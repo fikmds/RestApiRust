@@ -223,3 +223,86 @@ https://bytelearn.dev/rust-web-services/graceful-shutdown (keduanya axum 0.8).
 - OPTIONS dijawab handler eksplisit per path dengan `Allow` yang
   diturunkan dari registry. Belum ada CORS; bila nanti ditambah
   `CorsLayer`, bedakan preflight dari OPTIONS biasa.
+
+## Addendum 2026-12-14: pilihan frontend dashboard
+
+Snapshot di atas tidak ditulis ulang; addendum ini menambah keputusan
+frontend dan menandai status koreksi lama.
+
+### Status koreksi lama: sudah diterapkan
+
+Dua koreksi mendesak di awal dokumen ini sudah diterapkan di `Cargo.toml`
+yang sekarang: `http-body-util = "0.1"` (bukan `"0.2"`) dan
+`tower-http = "0.7"` dengan features `catch-panic, trace` (bukan `"0.6"`).
+Sisanya sesuai tabel versi: axum `0.8`, tokio `1`, tower `0.5` (dev),
+serde `1`, serde_json `1`, thiserror `2`, tracing `0.1`,
+tracing-subscriber `0.3`. Jadi bagian "Koreksi mendesak untuk coder" di
+atas statusnya selesai, tinggal jadi catatan sejarah.
+
+### Kebutuhan frontend
+
+Dashboard kecil di root `/`: daftar item + CRUD, katalog endpoint dari
+`GET /api/endpoints`, status health. Disajikan sebagai file statis oleh
+backend yang sama (`STATIC_DIR`, atau pencarian otomatis `frontend/dist`), jadi tidak ada
+server frontend terpisah di produksi. Konsekuensi kontrak: info API JSON
+pindah dari `GET /` ke `GET /api` (breaking change), dan root frontend
+berada di luar katalog registry. Implementasi akhirnya
+(`src/modules/frontend.rs`): `STATIC_DIR` tidak diset = cari otomatis
+`frontend/dist` relatif CWD lalu ancestor executable (hanya diterima bila
+ada `index.html`); direktori statis hilang/tanpa `index.html` membuat
+path frontend membalas 404 error envelope sementara API tetap jalan,
+path SPA tanpa ekstensi jatuh ke `index.html`, dan aset berekstensi yang
+hilang 404 envelope. Versi terpasang di `frontend/package.json`: svelte
+`^5.61.0`, vite `^8.4.2`, `@sveltejs/vite-plugin-svelte` `^7.3.3`,
+node `>=20.19.0`.
+
+### Perbandingan bukti
+
+| Pilihan | Ukuran bundle | Toolchain di dekstop | Catatan |
+|---|---|---|---|
+| **Svelte 5.61 + Vite 8.4.2 (dipilih)** | build lokal nyata **36,2 kB gzip** total (JS 32,13 + CSS 3,72 + index 0,46 kB gzip, theme-init 416 B); estimasi awal 16-30 kB | Node >= 20.19 (`engines` package.json), dekstop Node 22 | Compiler Svelte membuang runtime besar; output HTML/CSS/JS statis biasa, disajikan Axum apa adanya. Dev server Vite menyediakan proxy `/api` ke backend. |
+| React + Vite | **69,5 kB gzip** whole page | Node 22 siap | Pengukuran 6 Des 2026. Runtime React + ReactDOM ikut terkirim; untuk dashboard sekecil ini selisihnya terasa, walau ekosistemnya paling besar. |
+| Leptos CSR (WASM) | realistis **180-260 kB brotli** | trunk + target wasm **belum ada** di dekstop | Satu bahasa Rust memang menggoda, tapi perlu install trunk, target `wasm32-unknown-unknown`, dan build lebih lambat; bundle WASM jauh lebih besar dari JS hasil Svelte untuk UI sekecil ini. |
+| Dioxus web (WASM) | **220-320 kB brotli** | toolchain wasm belum ada | Sama seperti Leptos, plus ekosistem web-nya lebih muda. |
+| Yew (WASM) | **260-400 kB brotli** | toolchain wasm belum ada | Paling berat di antara kandidat untuk dashboard ini. |
+
+Catatan kejujuran angka: angka React adalah pengukuran whole page
+6 Des 2026; angka Svelte sekarang sudah pengukuran build lokal proyek
+ini (svelte 5.61, vite 8.4.2): JS 32,13 kB gzip, CSS 3,72 kB gzip,
+`index.html` 0,46 kB gzip, `theme-init.js` 416 B, total 36,2 kB gzip —
+sedikit di atas estimasi awal 16-30 kB, kesimpulan perbandingannya tidak
+berubah. Angka WASM adalah kisaran realistis brotli untuk aplikasi CSR
+sekelas dashboard, bukan pengukuran proyek ini. Perbandingan gzip vs brotli juga tidak
+persis setara; brotli biasanya lebih kecil dari gzip untuk konten sama,
+jadi keunggulan Svelte di tabel ini tidak dibesar-besarkan oleh satuan.
+
+### Keputusan
+
+**Svelte 5 + Vite.** Alasannya, urut dari yang paling menentukan:
+
+1. Bundle terkecil untuk kebutuhan ini (terukur 36,2 kB gzip total,
+   lawan 69,5 kB React dan 180 kB+ brotli untuk semua kandidat WASM).
+2. Toolchain sudah siap: Node 22 ada di dekstop, `npm ci && npm run build`
+   langsung jalan. Kandidat WASM butuh trunk/target wasm yang belum
+   terpasang, jadi deploy ikut tertahan urusan toolchain.
+3. Output statis sederhana cocok dengan model penyajian backend
+   (`STATIC_DIR`); dev proxy Vite menutup kebutuhan development tanpa CORS.
+4. Dashboard ini tidak butuh berbagi tipe/logika Rust dengan backend
+   sampai sepadan dengan biaya WASM; kontrak JSON + katalog
+   `/api/endpoints` sudah jadi sumber kebenaran bersama.
+
+Yang dikorbankan: tidak satu bahasa dengan backend, dan perlu Node saat
+build (tidak saat runtime; runtime tetap binary Rust + file statis).
+
+### Sumber
+
+- Svelte: https://svelte.dev/docs
+- Vite: https://vite.dev
+- Leptos: https://book.leptos.dev
+- Dioxus: https://dioxuslabs.com
+- Yew: https://yew.rs
+
+URL di atas adalah pintu masuk dokumentasi resmi masing-masing proyek,
+sesuai catatan research frontend; angka bundle di tabel adalah hasil
+pengukuran/estimasi yang diringkas di addendum ini, bukan klaim dari
+halaman-halaman tersebut.

@@ -1,7 +1,10 @@
-//! Thin binary entrypoint: init tracing, read config, serve `build_app()`
-//! with graceful shutdown on Ctrl+C and (on Unix) SIGTERM.
+//! Thin binary entrypoint: init tracing, read config from the
+//! environment, serve `build_app_with_config()` with graceful shutdown
+//! on Ctrl+C and (on Unix) SIGTERM.
 
-use rust_axum_rest_api::{build_app, modules::config::Config};
+use std::net::SocketAddr;
+
+use rust_axum_rest_api::{build_app_with_config, modules::config::Config};
 use tokio::net::TcpListener;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -14,17 +17,23 @@ async fn main() {
 
     let config = Config::from_env();
     let addr = config.socket_addr();
-    let app = build_app();
+    let app = build_app_with_config(config);
 
     let listener = TcpListener::bind(addr)
         .await
         .unwrap_or_else(|err| panic!("failed to bind {addr}: {err}"));
     tracing::info!("listening on http://{addr}");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("server error");
+    // ConnectInfo gives the rate limiter / concurrency guard the real
+    // peer address; X-Forwarded-For is only trusted from configured
+    // trusted proxies.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .expect("server error");
 }
 
 /// Resolve when the process is asked to stop: Ctrl+C on every platform,

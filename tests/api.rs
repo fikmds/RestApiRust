@@ -3,14 +3,20 @@
 //! Written against the public contract:
 //! - success envelope `{ success: true, data, meta? }`
 //! - error envelope `{ success: false, error: { code, message, details? } }`
-//! - endpoints: `GET /`, `GET /api/health`, `GET /api/endpoints`
-//!   (filters `method`/`plugin`/`search`), `TRACE /api/system/trace`,
+//! - root `GET|HEAD /` serves the frontend HTML (see `tests/frontend.rs`);
+//!   API info is `GET /api`, plus `GET /api/health`, `GET /api/endpoints`
+//!   (filters `method`/`plugin`/`category`/`search`),
+//!   `TRACE /api/system/trace`,
 //!   `GET|POST|OPTIONS /api/items`,
 //!   `GET|PUT|PATCH|DELETE|HEAD|OPTIONS /api/items/{id}`
 //! - item `{ id, name, description, quantity, tags, created_at, updated_at }`
 //! - `POST` -> 201 + `Location`, `DELETE`/`OPTIONS` -> 204 (+ `Allow`),
-//!   validation -> 422, malformed JSON -> 400, unknown route/item -> 404
-//!   envelope, wrong method -> 405 envelope + `Allow`.
+//!   body validation -> 422, query semantic errors -> 400, malformed JSON
+//!   -> 400, unknown/duplicate query params on any `/api` route -> 400,
+//!   unknown API route/item -> 404 envelope, wrong method -> 405 envelope
+//!   + `Allow`. Validation errors carry
+//!     `error.details.errors: [{field, code, message}]` (aggregated;
+//!     tag element errors use field `tags[i]`).
 //!
 //! Each test builds a fresh `build_app()`, so in-memory state never leaks
 //! between tests. Requests go through `tower::ServiceExt::oneshot`; no
@@ -153,6 +159,38 @@ fn assert_error_shape(body: &Value) -> String {
     code.to_string()
 }
 
+/// Asserts `error.details.errors` is a non-empty array of
+/// `{field, code, message}` (all non-empty strings) and returns the fields
+/// in order.
+fn validation_fields(body: &Value) -> Vec<String> {
+    assert_error_shape(body);
+    let errors = body["error"]["details"]["errors"]
+        .as_array()
+        .unwrap_or_else(|| panic!("details.errors must be an array: {body}"));
+    assert!(
+        !errors.is_empty(),
+        "details.errors must not be empty: {body}"
+    );
+    errors
+        .iter()
+        .map(|error| {
+            for key in ["field", "code", "message"] {
+                let value = error[key]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("details.errors[].{key} must be a string: {body}"));
+                assert!(
+                    !value.is_empty(),
+                    "details.errors[].{key} must not be empty: {body}"
+                );
+            }
+            error["field"]
+                .as_str()
+                .expect("field checked above")
+                .to_string()
+        })
+        .collect()
+}
+
 /// Parses an `Allow` header into a set of method names.
 fn allow_set(headers: &HeaderMap) -> BTreeSet<String> {
     let raw = headers
@@ -243,19 +281,34 @@ fn find_param<'a>(endpoint: &'a Value, name: &str) -> &'a Value {
 }
 
 // ---------------------------------------------------------------------------
-// Root & health
+// API info & health (root `/` is the frontend, see tests/frontend.rs)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn root_and_health_return_success_envelope() {
+async fn api_info_and_health_return_success_envelope() {
     let app = build_app();
 
-    let (status, _headers, body) = request(&app, "GET", "/", None).await;
+    let (status, headers, body) = request(&app, "GET", "/api", None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_success(&body);
     assert!(
         body["data"].is_object(),
-        "root data must be an object: {body}"
+        "api info data must be an object: {body}"
+    );
+    for field in ["name", "version", "description"] {
+        assert!(
+            body["data"][field]
+                .as_str()
+                .is_some_and(|value| !value.is_empty()),
+            "api info data.{field} must be a non-empty string: {body}"
+        );
+    }
+    assert_eq!(body["data"]["endpoints_url"], json!("/api/endpoints"));
+    assert_eq!(body["data"]["health_url"], json!("/api/health"));
+    assert_eq!(
+        headers.get(header::CACHE_CONTROL).unwrap(),
+        "no-store",
+        "API responses must be no-store: {headers:?}"
     );
 
     let (status, _headers, body) = request(&app, "GET", "/api/health", None).await;
@@ -504,7 +557,8 @@ async fn validation_failures_return_422_envelope() {
             StatusCode::UNPROCESSABLE_ENTITY,
             "payload {payload} -> body: {body}"
         );
-        assert_error_shape(&body);
+        // Every body validation failure names the offending field(s).
+        validation_fields(&body);
     }
 
     // Nothing was created by the rejected payloads.
@@ -530,10 +584,10 @@ async fn validation_failures_return_422_envelope() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
     assert_error_shape(&body);
 
-    // Invalid list query values are validation errors too.
+    // Query semantic errors are 400 (not 422), still with field details.
     let (status, _headers, body) = request(&app, "GET", "/api/items?page=0", None).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
-    assert_error_shape(&body);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(validation_fields(&body), vec!["page".to_string()]);
 }
 
 #[tokio::test]
@@ -566,7 +620,7 @@ async fn invalid_item_id_returns_400_envelope() {
 async fn unknown_route_and_missing_item_return_404_envelope() {
     let app = build_app();
 
-    let (status, _headers, body) = request(&app, "GET", "/tidak-ada", None).await;
+    let (status, _headers, body) = request(&app, "GET", "/api/tidak-ada", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
     assert_error_shape(&body);
 
@@ -641,7 +695,7 @@ async fn error_shape_is_consistent_across_statuses() {
     let app = build_app();
 
     let (status_400, _h, body_400) = request_text(&app, "POST", "/api/items", "{rusak").await;
-    let (status_404, _h, body_404) = request(&app, "GET", "/tidak-ada", None).await;
+    let (status_404, _h, body_404) = request(&app, "GET", "/api/tidak-ada", None).await;
     let (status_405, headers_405, body_405) = request(&app, "POST", "/api/health", None).await;
     let (status_422, _h, body_422) =
         request(&app, "POST", "/api/items", Some(json!({ "name": "" }))).await;
@@ -686,7 +740,7 @@ async fn endpoints_catalog_is_complete_and_well_formed() {
 
     // The full contract surface: 4 system + 9 items endpoints.
     let expected: BTreeSet<(String, String)> = [
-        ("GET", "/"),
+        ("GET", "/api"),
         ("GET", "/api/health"),
         ("GET", "/api/endpoints"),
         ("TRACE", "/api/system/trace"),
@@ -726,9 +780,12 @@ async fn endpoints_catalog_is_complete_and_well_formed() {
         assert!(methods.contains(method), "method {method} missing: {body}");
     }
 
-    // Every entry is well formed and owned by a known plugin.
+    // Every entry is well formed and carries both its owning `plugin`
+    // and its catalog `category` (the two are independent fields;
+    // category defaults to the plugin name, and both plugins here use
+    // their own name as the category).
     for entry in entries {
-        for field in ["method", "path", "plugin"] {
+        for field in ["method", "path", "plugin", "category"] {
             let value = entry[field]
                 .as_str()
                 .unwrap_or_else(|| panic!("entry.{field} must be a string: {entry}"));
@@ -740,6 +797,10 @@ async fn endpoints_catalog_is_complete_and_well_formed() {
         assert!(
             ["system", "items"].contains(&entry["plugin"].as_str().expect("plugin")),
             "unknown plugin in entry: {entry}"
+        );
+        assert!(
+            ["system", "items"].contains(&entry["category"].as_str().expect("category")),
+            "unknown category in entry: {entry}"
         );
         let params = entry["params"]
             .as_array()
@@ -758,23 +819,18 @@ async fn endpoints_catalog_is_complete_and_well_formed() {
         }
     }
 
-    // Plugin ownership: system endpoints vs items endpoints.
-    assert_eq!(
-        find_endpoint(entries, "GET", "/api/health")["plugin"],
-        json!("system")
-    );
-    assert_eq!(
-        find_endpoint(entries, "TRACE", "/api/system/trace")["plugin"],
-        json!("system")
-    );
-    assert_eq!(
-        find_endpoint(entries, "POST", "/api/items")["plugin"],
-        json!("items")
-    );
-    assert_eq!(
-        find_endpoint(entries, "DELETE", "/api/items/{id}")["plugin"],
-        json!("items")
-    );
+    // Plugin/category ownership: system endpoints vs items endpoints.
+    for (method, path, owner) in [
+        ("GET", "/api", "system"),
+        ("GET", "/api/health", "system"),
+        ("TRACE", "/api/system/trace", "system"),
+        ("POST", "/api/items", "items"),
+        ("DELETE", "/api/items/{id}", "items"),
+    ] {
+        let entry = find_endpoint(entries, method, path);
+        assert_eq!(entry["plugin"], json!(owner), "{method} {path}: {entry}");
+        assert_eq!(entry["category"], json!(owner), "{method} {path}: {entry}");
+    }
 }
 
 #[tokio::test]
@@ -803,13 +859,13 @@ async fn endpoints_param_metadata_matches_contract() {
 
     // List + catalog query params are documented as optional query params.
     let list = find_endpoint(entries, "GET", "/api/items");
-    for param_name in ["page", "per_page", "search"] {
+    for param_name in ["page", "per_page", "search", "tag", "has_description"] {
         let param = find_param(list, param_name);
         assert_eq!(param["location"], json!("query"), "param: {param}");
         assert_eq!(param["required"], json!(false), "param: {param}");
     }
     let catalog = find_endpoint(entries, "GET", "/api/endpoints");
-    for param_name in ["method", "plugin", "search"] {
+    for param_name in ["method", "plugin", "category", "search"] {
         let param = find_param(catalog, param_name);
         assert_eq!(param["location"], json!("query"), "param: {param}");
         assert_eq!(param["required"], json!(false), "param: {param}");
@@ -817,7 +873,7 @@ async fn endpoints_param_metadata_matches_contract() {
 }
 
 #[tokio::test]
-async fn endpoints_filters_by_method_plugin_and_search() {
+async fn endpoints_filters_by_method_plugin_category_and_search() {
     let app = build_app();
 
     // method=POST: only POST entries (exactly the create endpoint).
@@ -837,7 +893,18 @@ async fn endpoints_filters_by_method_plugin_and_search() {
     assert!(!entries.is_empty(), "body: {body}");
     assert!(entries.iter().all(|entry| entry["method"] == json!("GET")));
 
-    // plugin=items: only items entries (3 collection + 6 item = 9).
+    // category=items: only items entries (3 collection + 6 item = 9).
+    let (status, _headers, body) =
+        request(&app, "GET", "/api/endpoints?category=items", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let entries = endpoint_entries(&body);
+    assert_eq!(body["data"]["total"], json!(entries.len()), "body: {body}");
+    assert_eq!(entries.len(), 9, "body: {body}");
+    assert!(entries
+        .iter()
+        .all(|entry| { entry["category"] == json!("items") && entry["plugin"] == json!("items") }));
+
+    // plugin=items: the same 9 entries, filtered by owning plugin.
     let (status, _headers, body) = request(&app, "GET", "/api/endpoints?plugin=items", None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let entries = endpoint_entries(&body);
@@ -847,7 +914,30 @@ async fn endpoints_filters_by_method_plugin_and_search() {
         .iter()
         .all(|entry| entry["plugin"] == json!("items")));
 
-    // plugin=system: the 4 system endpoints.
+    // plugin and category combine with AND: no endpoint is owned by
+    // the items plugin under the system category (or vice versa).
+    let (status, _headers, body) = request(
+        &app,
+        "GET",
+        "/api/endpoints?plugin=items&category=system",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["total"], json!(0), "body: {body}");
+    assert!(endpoint_entries(&body).is_empty(), "body: {body}");
+
+    // category=system: the 4 system endpoints (info, health, catalog, trace).
+    let (status, _headers, body) =
+        request(&app, "GET", "/api/endpoints?category=system", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let entries = endpoint_entries(&body);
+    assert_eq!(entries.len(), 4, "body: {body}");
+    assert!(entries.iter().all(|entry| {
+        entry["category"] == json!("system") && entry["plugin"] == json!("system")
+    }));
+
+    // plugin=system: the same 4 endpoints, filtered by owning plugin.
     let (status, _headers, body) = request(&app, "GET", "/api/endpoints?plugin=system", None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let entries = endpoint_entries(&body);
@@ -870,10 +960,11 @@ async fn endpoints_filters_by_method_plugin_and_search() {
     );
     for entry in entries {
         let haystack = format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {}",
             entry["method"].as_str().unwrap_or_default(),
             entry["path"].as_str().unwrap_or_default(),
             entry["plugin"].as_str().unwrap_or_default(),
+            entry["category"].as_str().unwrap_or_default(),
             entry["summary"].as_str().unwrap_or_default(),
             entry["description"].as_str().unwrap_or_default()
         )
@@ -885,22 +976,32 @@ async fn endpoints_filters_by_method_plugin_and_search() {
     }
 
     // Filters combine with AND.
-    let (status, _headers, body) =
-        request(&app, "GET", "/api/endpoints?method=GET&plugin=items", None).await;
+    let (status, _headers, body) = request(
+        &app,
+        "GET",
+        "/api/endpoints?method=GET&category=items",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let entries = endpoint_entries(&body);
     assert_eq!(entries.len(), 2, "body: {body}");
     assert!(entries
         .iter()
-        .all(|entry| entry["method"] == json!("GET") && entry["plugin"] == json!("items")));
+        .all(|entry| entry["method"] == json!("GET") && entry["category"] == json!("items")));
 
-    // A filter that matches nothing is an empty list, not an error.
-    let (status, _headers, body) =
-        request(&app, "GET", "/api/endpoints?plugin=tidak-ada", None).await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    assert_success(&body);
-    assert_eq!(body["data"]["total"], json!(0), "body: {body}");
-    assert!(endpoint_entries(&body).is_empty(), "body: {body}");
+    // A filter that matches nothing is an empty list, not an error
+    // (for both the category and the plugin filter).
+    for uri in [
+        "/api/endpoints?category=tidak-ada",
+        "/api/endpoints?plugin=tidak-ada",
+    ] {
+        let (status, _headers, body) = request(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "GET {uri} body: {body}");
+        assert_success(&body);
+        assert_eq!(body["data"]["total"], json!(0), "GET {uri} body: {body}");
+        assert!(endpoint_entries(&body).is_empty(), "GET {uri} body: {body}");
+    }
 }
 
 #[tokio::test]
@@ -957,17 +1058,20 @@ async fn trace_does_not_echo_authorization_header() {
 
 #[tokio::test]
 async fn head_on_system_routes_is_405_not_served() {
-    // Regression: GET registrations must not implicitly serve HEAD;
-    // only HEAD /api/items/{id} exists in the catalog.
+    // Regression: GET registrations must not implicitly serve HEAD.
+    // HEAD exists only on `/` (frontend), SPA fallback paths, and
+    // `/api/items/{id}`; the GET-only API routes answer 405, body empty.
     let app = build_app();
-    for uri in ["/", "/api/health", "/api/endpoints"] {
-        let (status, headers, _body) = request(&app, "HEAD", uri, None).await;
+    for uri in ["/api", "/api/health", "/api/endpoints", "/api/items"] {
+        let (status, headers, bytes) = send_raw(&app, "HEAD", uri, None, &[]).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "HEAD {uri}");
-        assert_eq!(
-            allow_set(&headers),
-            method_set(&["GET"]),
-            "HEAD {uri} Allow must be exactly GET"
-        );
+        assert!(bytes.is_empty(), "HEAD {uri} error body must be empty");
+        let expected = if uri == "/api/items" {
+            method_set(&["GET", "POST", "OPTIONS"])
+        } else {
+            method_set(&["GET"])
+        };
+        assert_eq!(allow_set(&headers), expected, "HEAD {uri} Allow");
     }
 }
 
@@ -1026,7 +1130,7 @@ async fn endpoints_param_metadata_is_exact_per_endpoint() {
 
     // (method, path) -> exact set of "location:name:type:required".
     let expected: &[(&str, &str, &[&str])] = &[
-        ("GET", "/", &[]),
+        ("GET", "/api", &[]),
         ("GET", "/api/health", &[]),
         (
             "GET",
@@ -1034,6 +1138,7 @@ async fn endpoints_param_metadata_is_exact_per_endpoint() {
             &[
                 "query:method:string:false",
                 "query:plugin:string:false",
+                "query:category:string:false",
                 "query:search:string:false",
             ],
         ),
@@ -1047,6 +1152,8 @@ async fn endpoints_param_metadata_is_exact_per_endpoint() {
                 "query:search:string:false",
                 "query:sort:string:false",
                 "query:order:string:false",
+                "query:tag:string:false",
+                "query:has_description:boolean:false",
             ],
         ),
         (
@@ -1125,8 +1232,429 @@ async fn guard_regressions_control_chars_and_search_cap() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
 
-    // Over-long search needle -> 422, not a free CPU scan.
+    // Over-long search needle -> 400 query semantic error, not a free
+    // CPU scan and not a 422 (422 is for request bodies).
     let uri = format!("/api/items?search={}", "a".repeat(101));
     let (status, _h, body) = request(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(validation_fields(&body), vec!["search".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// Query semantics: 400 (not 422), aggregated field details
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn query_semantic_errors_are_400_with_field_details() {
+    let app = build_app();
+
+    for (uri, field) in [
+        ("/api/items?page=0", "page"),
+        ("/api/items?per_page=0", "per_page"),
+        ("/api/items?per_page=101", "per_page"),
+        ("/api/items?sort=bogus", "sort"),
+        ("/api/items?order=sideways", "order"),
+        ("/api/items?has_description=maybe", "has_description"),
+        ("/api/endpoints?method=FETCH", "method"),
+    ] {
+        let (status, _headers, body) = request(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "GET {uri} body: {body}");
+        assert!(
+            validation_fields(&body).iter().any(|f| f == field),
+            "GET {uri} must name field {field}: {body}"
+        );
+    }
+
+    // Over-long tag filter value is a query semantic error too.
+    let uri = format!("/api/items?tag={}", "a".repeat(51));
+    let (status, _headers, body) = request(&app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert!(
+        validation_fields(&body).iter().any(|f| f == "tag"),
+        "{body}"
+    );
+
+    // Query errors aggregate: every bad parameter is reported at once.
+    let (status, _headers, body) = request(
+        &app,
+        "GET",
+        "/api/items?page=0&per_page=101&sort=bogus&order=sideways",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    let fields: BTreeSet<String> = validation_fields(&body).into_iter().collect();
+    for field in ["page", "per_page", "sort", "order"] {
+        assert!(fields.contains(field), "missing {field} in {body}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_and_duplicate_query_rejected_on_all_api_routes() {
+    let app = build_app();
+    let (id, _created) = create_item(&app, json!({ "name": "Kopi" })).await;
+    let item_uri = format!("/api/items/{id}");
+
+    // Unknown query parameter: every /api route rejects it with 400,
+    // including routes that take no query parameters at all.
+    let unknown_cases: Vec<(&str, String, Option<Value>)> = vec![
+        ("GET", "/api?bogus=1".to_string(), None),
+        ("GET", "/api/health?bogus=1".to_string(), None),
+        ("GET", "/api/endpoints?bogus=1".to_string(), None),
+        ("GET", "/api/items?bogus=1".to_string(), None),
+        (
+            "POST",
+            "/api/items?bogus=1".to_string(),
+            Some(json!({ "name": "Tidak boleh tercipta" })),
+        ),
+        ("OPTIONS", "/api/items?bogus=1".to_string(), None),
+        ("GET", format!("{item_uri}?bogus=1"), None),
+        (
+            "PUT",
+            format!("{item_uri}?bogus=1"),
+            Some(json!({ "name": "Kopi", "quantity": 1 })),
+        ),
+        (
+            "PATCH",
+            format!("{item_uri}?bogus=1"),
+            Some(json!({ "quantity": 2 })),
+        ),
+        ("DELETE", format!("{item_uri}?bogus=1"), None),
+        ("OPTIONS", format!("{item_uri}?bogus=1"), None),
+        ("TRACE", "/api/system/trace?bogus=1".to_string(), None),
+    ];
+    for (method, uri, payload) in unknown_cases {
+        let (status, _headers, body) = request(&app, method, &uri, payload).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{method} {uri} body: {body}"
+        );
+        assert_eq!(assert_error_shape(&body), "INVALID_QUERY", "{method} {uri}");
+        assert!(
+            validation_fields(&body)
+                .iter()
+                .any(|field| field == "bogus"),
+            "{method} {uri} must name the unknown parameter: {body}"
+        );
+    }
+
+    // The rejected POST created nothing and the rejected DELETE/PATCH
+    // changed nothing.
+    let (status, _headers, body) = request(&app, "GET", "/api/items", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(meta_u64(&body, "total"), Some(1), "body: {body}");
+    assert_eq!(body["data"][0]["name"], json!("Kopi"));
+
+    // HEAD with an unknown query parameter: 400, still an empty body.
+    let (status, _headers, bytes) =
+        send_raw(&app, "HEAD", &format!("{item_uri}?bogus=1"), None, &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(bytes.is_empty(), "HEAD error body must be empty");
+
+    // Duplicate query parameters are rejected even when the parameter
+    // itself is known and each value is individually valid.
+    for uri in [
+        "/api/items?page=1&page=2",
+        "/api/items?search=a&search=b",
+        "/api/endpoints?method=GET&method=POST",
+        "/api/endpoints?plugin=items&plugin=system",
+        "/api/endpoints?category=items&category=system",
+        "/api/health?bogus=1&bogus=2",
+    ] {
+        let (status, _headers, body) = request(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "GET {uri} body: {body}");
+        assert_eq!(assert_error_shape(&body), "INVALID_QUERY", "GET {uri}");
+        validation_fields(&body);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body validation aggregation, tags[i], PATCH null
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn validation_aggregates_all_fields_including_tag_indexes() {
+    let app = build_app();
+
+    // Semantic errors in every field at once, including individual tag
+    // elements addressed as tags[i].
+    let payload = json!({
+        "name": "   ",
+        "description": "x".repeat(501),
+        "quantity": 1_000_001,
+        "tags": ["ok", "  ", "y".repeat(51), "bad\u{0007}tag"]
+    });
+    let (status, _headers, body) = request(&app, "POST", "/api/items", Some(payload)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    let fields: BTreeSet<String> = validation_fields(&body).into_iter().collect();
+    for field in [
+        "name",
+        "description",
+        "quantity",
+        "tags[1]",
+        "tags[2]",
+        "tags[3]",
+    ] {
+        assert!(fields.contains(field), "missing {field} in {body}");
+    }
+    assert!(
+        !fields.contains("tags[0]"),
+        "the valid tag must not be flagged: {body}"
+    );
+
+    // Type errors aggregate the same way (wrong JSON types, nulls inside
+    // tags), instead of failing on the first one.
+    let payload = json!({
+        "name": 123,
+        "quantity": "banyak",
+        "tags": [1, "ok", null]
+    });
+    let (status, _headers, body) = request(&app, "POST", "/api/items", Some(payload)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    let fields: BTreeSet<String> = validation_fields(&body).into_iter().collect();
+    for field in ["name", "quantity", "tags[0]", "tags[2]"] {
+        assert!(fields.contains(field), "missing {field} in {body}");
+    }
+
+    // Missing required name aggregates with the other field errors.
+    let (status, _headers, body) = request(
+        &app,
+        "POST",
+        "/api/items",
+        Some(json!({ "quantity": -1, "tags": [""] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    let fields: BTreeSet<String> = validation_fields(&body).into_iter().collect();
+    for field in ["name", "quantity", "tags[0]"] {
+        assert!(fields.contains(field), "missing {field} in {body}");
+    }
+
+    // Too many tags is an error on the array itself.
+    let many_tags: Vec<&str> = vec!["t"; 11];
+    let payload = json!({ "name": "Kopi", "tags": many_tags });
+    let (status, _headers, body) = request(&app, "POST", "/api/items", Some(payload)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        validation_fields(&body).iter().any(|field| field == "tags"),
+        "{body}"
+    );
+
+    // Nothing was created by any rejected payload.
+    let (status, _headers, body) = request(&app, "GET", "/api/items", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(meta_u64(&body, "total"), Some(0), "body: {body}");
+}
+
+#[tokio::test]
+async fn patch_null_name_is_field_error_and_patch_is_atomic() {
+    let app = build_app();
+    let (id, _created) = create_item(
+        &app,
+        json!({ "name": "Kopi", "description": "Arabika", "quantity": 3 }),
+    )
+    .await;
+    let item_uri = format!("/api/items/{id}");
+
+    // Explicit null for a non-nullable field is a 422 naming that field,
+    // not silently "field absent".
+    for (payload, field) in [
+        (json!({ "name": null }), "name"),
+        (json!({ "quantity": null }), "quantity"),
+        (json!({ "tags": null }), "tags"),
+    ] {
+        let (status, _headers, body) =
+            request(&app, "PATCH", &item_uri, Some(payload.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "payload {payload} body: {body}"
+        );
+        assert!(
+            validation_fields(&body).iter().any(|f| f == field),
+            "payload {payload} must name field {field}: {body}"
+        );
+    }
+
+    // A patch mixing a valid change with null name changes nothing.
+    let (status, _headers, body) = request(
+        &app,
+        "PATCH",
+        &item_uri,
+        Some(json!({ "name": null, "quantity": 99 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    let (status, _headers, body) = request(&app, "GET", &item_uri, None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["name"], json!("Kopi"));
+    assert_eq!(body["data"]["quantity"], json!(3), "patch must be atomic");
+
+    // PUT with null name is the same field error.
+    let (status, _headers, body) = request(
+        &app,
+        "PUT",
+        &item_uri,
+        Some(json!({ "name": null, "quantity": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "body: {body}");
+    assert!(
+        validation_fields(&body).iter().any(|f| f == "name"),
+        "{body}"
+    );
+
+    // description:null remains the one legal null: it clears the field.
+    let (status, _headers, body) = request(
+        &app,
+        "PATCH",
+        &item_uri,
+        Some(json!({ "description": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["description"], Value::Null);
+    assert_eq!(body["data"]["name"], json!("Kopi"));
+}
+
+// ---------------------------------------------------------------------------
+// List sort quantity/created_at, tag filter, has_description
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_sort_quantity_created_at_tag_and_has_description() {
+    let app = build_app();
+
+    let (_id_a, _a) = create_item(
+        &app,
+        json!({ "name": "alpha", "quantity": 30, "tags": ["Kopi", "panas"] }),
+    )
+    .await;
+    // created_at has one-second resolution; cross a second boundary so
+    // sort=created_at has an observable order distinct from insertion.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    create_item(
+        &app,
+        json!({
+            "name": "beta",
+            "description": "ada deskripsi",
+            "quantity": 10,
+            "tags": ["kopi", "dingin"]
+        }),
+    )
+    .await;
+    create_item(
+        &app,
+        json!({ "name": "gamma", "description": "juga ada", "quantity": 20, "tags": ["teh"] }),
+    )
+    .await;
+
+    let names = |body: &Value| -> Vec<String> {
+        body["data"]
+            .as_array()
+            .expect("list data must be an array")
+            .iter()
+            .map(|item| item["name"].as_str().expect("item name").to_string())
+            .collect()
+    };
+
+    // sort=quantity, both directions.
+    let (status, _h, body) = request(&app, "GET", "/api/items?sort=quantity&order=asc", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body), vec!["beta", "gamma", "alpha"], "body: {body}");
+    let (status, _h, body) =
+        request(&app, "GET", "/api/items?sort=quantity&order=desc", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body), vec!["alpha", "gamma", "beta"], "body: {body}");
+
+    // sort=created_at: alpha is a full second older than the rest.
+    let (status, _h, body) =
+        request(&app, "GET", "/api/items?sort=created_at&order=asc", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body)[0], "alpha", "body: {body}");
+    let stamps: Vec<u64> = body["data"]
+        .as_array()
+        .expect("list data")
+        .iter()
+        .map(|item| item["created_at"].as_u64().expect("created_at"))
+        .collect();
+    assert!(
+        stamps.windows(2).all(|pair| pair[0] <= pair[1]),
+        "created_at asc must be non-decreasing: {stamps:?}"
+    );
+    let (status, _h, body) =
+        request(&app, "GET", "/api/items?sort=created_at&order=desc", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body)[2], "alpha", "body: {body}");
+
+    // tag filter: exact tag match, case-insensitive, not a substring.
+    let (status, _h, body) = request(&app, "GET", "/api/items?tag=KOPI", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(meta_u64(&body, "total"), Some(2), "body: {body}");
+    let (status, _h, body) = request(&app, "GET", "/api/items?tag=kop", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        meta_u64(&body, "total"),
+        Some(0),
+        "tag filter must be exact, not substring: {body}"
+    );
+
+    // has_description true/false partition the list.
+    let (status, _h, body) = request(&app, "GET", "/api/items?has_description=true", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body), vec!["beta", "gamma"], "body: {body}");
+    let (status, _h, body) = request(&app, "GET", "/api/items?has_description=false", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body), vec!["alpha"], "body: {body}");
+
+    // Filters combine with AND (tag + has_description + search).
+    let (status, _h, body) = request(
+        &app,
+        "GET",
+        "/api/items?tag=kopi&has_description=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body), vec!["beta"], "body: {body}");
+    let (status, _h, body) = request(
+        &app,
+        "GET",
+        "/api/items?tag=kopi&has_description=false&search=alpha",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(names(&body), vec!["alpha"], "body: {body}");
+}
+
+// ---------------------------------------------------------------------------
+// HEAD errors: empty body, headers still describe the error
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn head_error_responses_have_empty_body() {
+    let app = build_app();
+
+    for (uri, expected) in [
+        ("/api/items/999999", StatusCode::NOT_FOUND),
+        ("/api/items/abc", StatusCode::BAD_REQUEST),
+        ("/api/items/0", StatusCode::BAD_REQUEST),
+        ("/api/tidak-ada", StatusCode::NOT_FOUND),
+        ("/api/health", StatusCode::METHOD_NOT_ALLOWED),
+        ("/api", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let (status, headers, bytes) = send_raw(&app, "HEAD", uri, None, &[]).await;
+        assert_eq!(status, expected, "HEAD {uri}");
+        assert!(
+            bytes.is_empty(),
+            "HEAD {uri} error body must be empty: {bytes:?}"
+        );
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).unwrap(),
+            "no-store",
+            "HEAD {uri} API error must be no-store: {headers:?}"
+        );
+    }
 }

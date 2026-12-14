@@ -2,3 +2,7 @@
 .env
 .env.*
 !.env.example
+
+# Frontend (Svelte + Vite)
+frontend/node_modules/
+frontend/dist/

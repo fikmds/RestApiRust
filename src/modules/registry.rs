@@ -118,11 +118,26 @@ impl Registry {
             .find(|e| e.method == method && e.path == path)
     }
 
+    /// Cari endpoint yang cocok dengan method + path request konkret
+    /// (template `{id}` cocok dengan segmen konkret). Template yang
+    /// persis sama dengan path didahulukan daripada template ber-capture
+    /// yang juga cocok. Dipakai middleware query guard.
+    pub fn match_endpoint(&self, method: HttpMethod, path: &str) -> Option<&EndpointMeta> {
+        self.endpoints
+            .iter()
+            .find(|e| e.method == method && e.path == path)
+            .or_else(|| {
+                self.endpoints
+                    .iter()
+                    .find(|e| e.method == method && path_matches(&e.path, path))
+            })
+    }
+
     /// Filter endpoint. Semua argumen opsional dan digabung dengan AND:
     /// - `method`: method persis.
     /// - `plugin`: nama plugin persis (string kosong = tanpa filter).
     /// - `search`: substring case-insensitive pada method, path, plugin,
-    ///   summary, dan description (string kosong = tanpa filter).
+    ///   category, summary, dan description (string kosong = tanpa filter).
     pub fn filter(
         &self,
         method: Option<HttpMethod>,
@@ -149,8 +164,8 @@ impl Registry {
                 }
                 if let Some(needle) = &needle {
                     let haystack = format!(
-                        "{} {} {} {} {}",
-                        e.method, e.path, e.plugin, e.summary, e.description
+                        "{} {} {} {} {} {}",
+                        e.method, e.path, e.plugin, e.category, e.summary, e.description
                     )
                     .to_lowercase();
                     if !haystack.contains(needle.as_str()) {
@@ -379,14 +394,7 @@ mod tests {
     use crate::plugins::params::{ParamDef, ParamType};
 
     fn ep(method: HttpMethod, path: &str, plugin: &str, summary: &str) -> EndpointMeta {
-        let mut meta = EndpointMeta {
-            method,
-            path: path.to_string(),
-            plugin: plugin.to_string(),
-            summary: summary.to_string(),
-            description: String::new(),
-            params: Vec::new(),
-        };
+        let mut meta = EndpointMeta::new(method, path, plugin, summary);
         if path.contains("{id}") {
             meta.params.push(ParamDef::path("id", ParamType::Integer));
         }

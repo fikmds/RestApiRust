@@ -1,0 +1,474 @@
+/* Dashboard RestApiRust.
+   Satu aksen teal; warna chip method fungsional (membedakan method).
+   Radius 6px kontrol, 10px panel. Font sistem, mono hanya untuk path/kode. */
+
+:root {
+  color-scheme: light;
+  --bg: #f6f8f7;
+  --surface: #ffffff;
+  --surface-muted: #edf2f0;
+  --text: #16211d;
+  --muted: #3f524a;
+  --border: #b9c8c1;
+  --accent: #0a6653;
+  --accent-hover: #084f40;
+  --on-accent: #ffffff;
+  --accent-soft: #e0f0ea;
+  --danger: #a61c14;
+  --danger-hover: #87160f;
+  --on-danger: #ffffff;
+  --danger-soft: #fbe9e7;
+  --ok: #0a6653;
+  --warn-soft: #fdf3e0;
+  --warn-text: #6b4a00;
+  --focus: #0a6653;
+  --code-bg: #eef3f1;
+  --shadow: 0 12px 32px rgb(10 30 24 / 0.18);
+
+  --chip-get-bg: #dff2ea;
+  --chip-get-text: #07503f;
+  --chip-post-bg: #e1ebfb;
+  --chip-post-text: #173f7a;
+  --chip-put-bg: #fbeecd;
+  --chip-put-text: #6b4700;
+  --chip-patch-bg: #eee4fb;
+  --chip-patch-text: #4b2a7a;
+  --chip-delete-bg: #fbe3e0;
+  --chip-delete-text: #8a1a12;
+  --chip-neutral-bg: #e6ebe8;
+  --chip-neutral-text: #33463d;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --bg: #0f1513;
+    --surface: #182019;
+    --surface-muted: #1f2a24;
+    --text: #e9f1ed;
+    --muted: #b7c8bf;
+    --border: #3a4a42;
+    --accent: #2fbfa3;
+    --accent-hover: #4fd0b6;
+    --on-accent: #04231b;
+    --accent-soft: #12362c;
+    --danger: #f0938a;
+    --danger-hover: #f5aca4;
+    --on-danger: #3d0a06;
+    --danger-soft: #3a1a16;
+    --ok: #2fbfa3;
+    --warn-soft: #382d12;
+    --warn-text: #f2cf8a;
+    --focus: #2fbfa3;
+    --code-bg: #111a16;
+    --shadow: 0 12px 32px rgb(0 0 0 / 0.5);
+
+    --chip-get-bg: #0e3a2e;
+    --chip-get-text: #7fe3c6;
+    --chip-post-bg: #16283f;
+    --chip-post-text: #a8c8f5;
+    --chip-put-bg: #3a2c0d;
+    --chip-put-text: #f2cf8a;
+    --chip-patch-bg: #2a1c42;
+    --chip-patch-text: #cdb2f5;
+    --chip-delete-bg: #3d1712;
+    --chip-delete-text: #f5aca4;
+    --chip-neutral-bg: #26322c;
+    --chip-neutral-text: #c3d4ca;
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0f1513;
+  --surface: #182019;
+  --surface-muted: #1f2a24;
+  --text: #e9f1ed;
+  --muted: #b7c8bf;
+  --border: #3a4a42;
+  --accent: #2fbfa3;
+  --accent-hover: #4fd0b6;
+  --on-accent: #04231b;
+  --accent-soft: #12362c;
+  --danger: #f0938a;
+  --danger-hover: #f5aca4;
+  --on-danger: #3d0a06;
+  --danger-soft: #3a1a16;
+  --ok: #2fbfa3;
+  --warn-soft: #382d12;
+  --warn-text: #f2cf8a;
+  --focus: #2fbfa3;
+  --code-bg: #111a16;
+  --shadow: 0 12px 32px rgb(0 0 0 / 0.5);
+
+  --chip-get-bg: #0e3a2e;
+  --chip-get-text: #7fe3c6;
+  --chip-post-bg: #16283f;
+  --chip-post-text: #a8c8f5;
+  --chip-put-bg: #3a2c0d;
+  --chip-put-text: #f2cf8a;
+  --chip-patch-bg: #2a1c42;
+  --chip-patch-text: #cdb2f5;
+  --chip-delete-bg: #3d1712;
+  --chip-delete-text: #f5aca4;
+  --chip-neutral-bg: #26322c;
+  --chip-neutral-text: #c3d4ca;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family:
+    system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial,
+    sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+code,
+pre,
+.mono {
+  font-family:
+    ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas,
+    'Liberation Mono', monospace;
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.25;
+  margin: 0;
+}
+
+p {
+  margin: 0;
+}
+
+a {
+  color: var(--accent);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button,
+a[href],
+select,
+label[for],
+input[type='checkbox'],
+input[type='radio'] {
+  cursor: pointer;
+}
+
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.skip-link {
+  position: absolute;
+  left: 16px;
+  top: -64px;
+  z-index: 20;
+  padding: 12px 16px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+.skip-link:focus-visible {
+  top: 12px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Satu gutter untuk header, main, dan footer supaya tepinya sejajar. */
+.shell {
+  width: min(1200px, 100%);
+  margin-inline: auto;
+  padding-inline: clamp(16px, 4vw, 32px);
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: clamp(16px, 3vw, 24px);
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 10px 16px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 120ms ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-muted);
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: var(--danger-hover);
+  border-color: var(--danger-hover);
+}
+
+.btn-small {
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 0.9rem;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.field label {
+  font-weight: 600;
+  font-size: 0.92rem;
+}
+
+.field .hint {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.field .error-text {
+  color: var(--danger);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.input,
+select.input,
+textarea.input {
+  width: 100%;
+  min-height: 44px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+textarea.input {
+  min-height: 88px;
+  resize: vertical;
+}
+
+.input[aria-invalid='true'] {
+  border-color: var(--danger);
+  border-width: 2px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 64px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-family:
+    ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas,
+    'Liberation Mono', monospace;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: var(--chip-neutral-bg);
+  color: var(--chip-neutral-text);
+  flex: none;
+}
+
+.chip-get {
+  background: var(--chip-get-bg);
+  color: var(--chip-get-text);
+}
+.chip-post {
+  background: var(--chip-post-bg);
+  color: var(--chip-post-text);
+}
+.chip-put {
+  background: var(--chip-put-bg);
+  color: var(--chip-put-text);
+}
+.chip-patch {
+  background: var(--chip-patch-bg);
+  color: var(--chip-patch-text);
+}
+.chip-delete {
+  background: var(--chip-delete-bg);
+  color: var(--chip-delete-text);
+}
+
+.tag {
+  display: inline-flex;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-muted);
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+}
+
+.notice {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: var(--surface-muted);
+}
+
+.notice-warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border-color: var(--warn-text);
+}
+
+.notice-error {
+  background: var(--danger-soft);
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.notice-ok {
+  background: var(--accent-soft);
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.code-block {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--code-bg);
+  font-size: 0.88rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-x: auto;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+table.data-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.94rem;
+}
+
+table.data-table th,
+table.data-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: break-word;
+}
+
+table.data-table th {
+  font-size: 0.85rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+table.data-table td .mono {
+  overflow-wrap: anywhere;
+}
+
+dialog.app-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  padding: clamp(16px, 3vw, 24px);
+  box-shadow: var(--shadow);
+}
+
+dialog.app-dialog::backdrop {
+  background: rgb(0 0 0 / 0.55);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+
+  .btn:active:not(:disabled) {
+    transform: none;
+  }
+}

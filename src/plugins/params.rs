@@ -265,16 +265,26 @@ impl ParamDef {
     }
 }
 
-/// Metadata describing one endpoint: its method, path, owning plugin, human
-/// summary, and typed parameters.
+/// Metadata describing one endpoint: its method, path, owning plugin,
+/// catalog category, human summary, and typed parameters.
 ///
 /// The loader routes on `method` + `path` from this struct, and the registry
 /// catalogs the same record, so docs and routing share one source of truth.
+///
+/// `category` groups endpoints in the catalog (the `category` filter of
+/// `GET /api/endpoints`) independently of the owning plugin. It defaults to
+/// the plugin name in [`EndpointMeta::new`]; override it with
+/// [`EndpointMeta::category`] when a plugin's endpoints belong to a
+/// different (or several) catalog groups.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointMeta {
     pub method: HttpMethod,
     pub path: String,
     pub plugin: String,
+    /// Catalog group; serialized alongside the rest of the metadata.
+    /// `default` keeps older catalog JSON (without this field) readable.
+    #[serde(default)]
+    pub category: String,
     pub summary: String,
     pub description: String,
     pub params: Vec<ParamDef>,
@@ -287,14 +297,23 @@ impl EndpointMeta {
         plugin: impl Into<String>,
         summary: impl Into<String>,
     ) -> Self {
+        let plugin = plugin.into();
         Self {
             method,
             path: path.into(),
-            plugin: plugin.into(),
+            // Category defaults to the owning plugin; see `.category(...)`.
+            category: plugin.clone(),
+            plugin,
             summary: summary.into(),
             description: String::new(),
             params: Vec::new(),
         }
+    }
+
+    /// Override the catalog category (defaults to the plugin name).
+    pub fn category(mut self, category: impl Into<String>) -> Self {
+        self.category = category.into();
+        self
     }
 
     pub fn description(mut self, description: impl Into<String>) -> Self {
@@ -376,8 +395,18 @@ mod tests {
             .params(vec![ParamDef::header("x-request-id", ParamType::String)]);
         assert_eq!(meta.method, HttpMethod::Get);
         assert_eq!(meta.params.len(), 2);
+        // Category defaults to the owning plugin and is serialized.
+        assert_eq!(meta.category, "items");
         let value = serde_json::to_value(&meta).unwrap();
         assert_eq!(value["method"], json!("GET"));
         assert_eq!(value["plugin"], json!("items"));
+        assert_eq!(value["category"], json!("items"));
+
+        // ... and can be overridden independently of the plugin.
+        let meta = meta.category("catalog");
+        assert_eq!(meta.plugin, "items");
+        assert_eq!(meta.category, "catalog");
+        let value = serde_json::to_value(&meta).unwrap();
+        assert_eq!(value["category"], json!("catalog"));
     }
 }
