@@ -1,0 +1,54 @@
+//! State aplikasi bersama untuk semua handler (`Router::with_state`).
+//!
+//! Keputusan sadar tahap ini: state masih terpusat di core, termasuk
+//! store milik plugin contoh `items`. Plugin route+metadata baru tidak
+//! perlu menyentuh file ini, tapi plugin yang butuh store sendiri saat
+//! ini menambah field di [`AppState`] (belum ada state per-plugin yang
+//! terisolasi). Lihat README bagian keputusan desain.
+
+//! `items` memakai `tokio::sync::RwLock` (bukan `std::sync::RwLock`)
+//! supaya guard-nya `Send` dan aman dipegang melintasi `.await`:
+//! `state.items.read().await`, `state.items.write().await`.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use tokio::sync::RwLock;
+
+use crate::modules::registry::Registry;
+use crate::plugins::items::Item;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub items: Arc<RwLock<BTreeMap<u64, Item>>>,
+    pub next_id: Arc<AtomicU64>,
+    pub registry: Arc<Registry>,
+}
+
+impl AppState {
+    /// State baru dengan store item kosong; id pertama yang dialokasikan
+    /// adalah 1.
+    pub fn new(registry: Arc<Registry>) -> Self {
+        Self {
+            items: Arc::new(RwLock::new(BTreeMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+            registry,
+        }
+    }
+
+    /// Alokasikan id item berikutnya (monoton naik, tidak pernah dipakai
+    /// ulang selama proses hidup).
+    pub fn allocate_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("next_id", &self.next_id.load(Ordering::Relaxed))
+            .field("registered_endpoints", &self.registry.len())
+            .finish_non_exhaustive()
+    }
+}
