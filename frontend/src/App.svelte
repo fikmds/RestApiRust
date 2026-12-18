@@ -1,18 +1,32 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { apiFetch, errorMessage, isSuccessStatus, NetworkError, parseJson } from './lib/api';
+  import DownloaderStudio from './lib/components/DownloaderStudio.svelte';
   import EndpointExplorer from './lib/components/EndpointExplorer.svelte';
+  import FactsStudio from './lib/components/FactsStudio.svelte';
   import HealthStrip from './lib/components/HealthStrip.svelte';
   import ItemsPanel from './lib/components/ItemsPanel.svelte';
-  import type { CatalogData, EndpointMeta, Envelope } from './lib/types';
+  import SearchStudio from './lib/components/SearchStudio.svelte';
+  import ToolsStudio from './lib/components/ToolsStudio.svelte';
+  import type { CatalogData, EndpointMeta, Envelope, StudioTab } from './lib/types';
 
   type CatalogState = 'loading' | 'ready' | 'error';
   type Theme = 'light' | 'dark';
+
+  const TABS: { id: StudioTab; label: string; icon: string; hint: string }[] = [
+    { id: 'downloader', label: 'Downloader', icon: '↓', hint: 'TikTok, YouTube, ekstrak & probe URL' },
+    { id: 'search', label: 'Search', icon: '⌕', hint: 'Wikipedia, GitHub, crates, musik, buku, kamus' },
+    { id: 'facts', label: 'Fakta', icon: '✦', hint: 'Fakta unik, sejarah hari ini, kutipan' },
+    { id: 'tools', label: 'Tools', icon: '⚙', hint: 'QR, hash, encode, generator, teks, waktu' },
+    { id: 'items', label: 'Items', icon: '▤', hint: 'CRUD item in-memory dengan filter & sort' },
+    { id: 'explorer', label: 'API Explorer', icon: '{ }', hint: 'Coba semua endpoint + inspeksi respons' },
+  ];
 
   let endpoints = $state<EndpointMeta[]>([]);
   let catalogState = $state<CatalogState>('loading');
   let catalogError = $state('');
   let itemsRefresh = $state(0);
+  let activeTab = $state<StudioTab>('downloader');
 
   function initialTheme(): Theme {
     const saved = document.documentElement.dataset.theme;
@@ -32,6 +46,20 @@
     } catch {
       // Pilihan tema tetap berlaku untuk sesi ini.
     }
+  }
+
+  function selectTab(id: StudioTab) {
+    activeTab = id;
+    try {
+      window.history.replaceState(null, '', `#${id}`);
+    } catch {
+      // Hash URL opsional; abaikan bila history tidak tersedia.
+    }
+  }
+
+  function tabFromHash(): StudioTab | null {
+    const raw = window.location.hash.replace(/^#/, '');
+    return TABS.some((tab) => tab.id === raw) ? (raw as StudioTab) : null;
   }
 
   async function loadCatalog() {
@@ -63,10 +91,12 @@
 
   onMount(() => {
     theme = initialTheme();
+    activeTab = tabFromHash() ?? activeTab;
     void loadCatalog();
   });
 
   let pluginCount = $derived(new Set(endpoints.map((e) => e.plugin)).size);
+  let categoryCount = $derived(new Set(endpoints.map((e) => e.category)).size);
 </script>
 
 <a class="skip-link" href="#konten">Lewati ke konten</a>
@@ -74,13 +104,12 @@
 <header class="site-header">
   <div class="shell header-inner">
     <div class="brand">
-      <p class="brand-name">RestApiRust</p>
-      <p class="brand-sub">Dashboard API</p>
+      <span class="brand-mark" aria-hidden="true">R</span>
+      <div>
+        <p class="brand-name">RestApiRust</p>
+        <p class="brand-sub">All-in-One REST API &amp; Studio</p>
+      </div>
     </div>
-    <nav class="site-nav" aria-label="Bagian dashboard">
-      <a href="#endpoint">Endpoint</a>
-      <a href="#item">Item</a>
-    </nav>
     <div class="theme-toggle" role="group" aria-label="Tema tampilan">
       <button
         type="button"
@@ -103,7 +132,30 @@
 </header>
 
 <main id="konten" class="shell main">
-  <h1 class="visually-hidden">Dashboard RestApiRust</h1>
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="hero-copy">
+      <p class="eyebrow">Rust + Axum · Plugin Registry · Svelte 5</p>
+      <h1 id="hero-title">Satu server untuk downloader, search, fakta, tools, dan CRUD.</h1>
+      <p class="hero-sub">
+        Semua endpoint hidup sebagai plugin dengan metadata terdaftar, dilindungi rate limit,
+        batas body, dan proteksi SSRF. Dashboard ini memakai origin yang sama dengan API.
+      </p>
+    </div>
+    <dl class="hero-stats">
+      <div>
+        <dt>Endpoint</dt>
+        <dd>{catalogState === 'ready' ? endpoints.length : '…'}</dd>
+      </div>
+      <div>
+        <dt>Plugin</dt>
+        <dd>{catalogState === 'ready' ? pluginCount : '…'}</dd>
+      </div>
+      <div>
+        <dt>Kategori</dt>
+        <dd>{catalogState === 'ready' ? categoryCount : '…'}</dd>
+      </div>
+    </dl>
+  </section>
 
   <HealthStrip
     endpointCount={catalogState === 'ready' ? endpoints.length : null}
@@ -111,31 +163,80 @@
     {catalogState}
   />
 
-  <EndpointExplorer
-    {endpoints}
-    {catalogState}
-    error={catalogError}
-    onRetry={loadCatalog}
-    onMutated={() => (itemsRefresh += 1)}
-  />
+  <div class="studio-tabs" role="tablist" aria-label="Menu studio">
+    {#each TABS as tab (tab.id)}
+      <button
+        type="button"
+        role="tab"
+        id={`tab-${tab.id}`}
+        aria-selected={activeTab === tab.id}
+        aria-controls={`panel-${tab.id}`}
+        tabindex={activeTab === tab.id ? 0 : -1}
+        class="studio-tab"
+        class:active={activeTab === tab.id}
+        onclick={() => selectTab(tab.id)}
+      >
+        <span class="tab-icon mono" aria-hidden="true">{tab.icon}</span>
+        <span class="tab-text">
+          <span class="tab-label">{tab.label}</span>
+          <span class="tab-hint">{tab.hint}</span>
+        </span>
+      </button>
+    {/each}
+  </div>
 
-  <ItemsPanel refreshSignal={itemsRefresh} />
+  <div
+    id={`panel-${activeTab}`}
+    class="tab-panel"
+    class:panel={activeTab === 'downloader' ||
+      activeTab === 'search' ||
+      activeTab === 'facts' ||
+      activeTab === 'tools'}
+    role="tabpanel"
+    aria-labelledby={`tab-${activeTab}`}
+  >
+    {#if activeTab === 'downloader'}
+      <DownloaderStudio />
+    {:else if activeTab === 'search'}
+      <SearchStudio />
+    {:else if activeTab === 'facts'}
+      <FactsStudio />
+    {:else if activeTab === 'tools'}
+      <ToolsStudio />
+    {:else if activeTab === 'items'}
+      <ItemsPanel refreshSignal={itemsRefresh} />
+    {:else}
+      <EndpointExplorer
+        {endpoints}
+        {catalogState}
+        error={catalogError}
+        onRetry={loadCatalog}
+        onMutated={() => (itemsRefresh += 1)}
+      />
+    {/if}
+  </div>
 </main>
 
 <footer class="site-footer">
-  <div class="shell">
+  <div class="shell footer-inner">
     <p>
-      RestApiRust: REST API Rust dan Axum dengan plugin registry. Dashboard ini
-      berbicara ke API yang sama dari origin yang sama. Root
-      <code>/</code> adalah dashboard ini; info API ada di
-      <code>GET /api</code>.
+      RestApiRust: REST API Rust dan Axum dengan plugin registry. Info API ada di
+      <code>GET /api</code>, katalog endpoint di <code>GET /api/endpoints</code>.
+    </p>
+    <p class="footer-note">
+      Data item disimpan in-memory dan hilang saat restart. Belum ada auth — jangan ekspos data
+      sensitif.
     </p>
   </div>
 </footer>
 
 <style>
   .site-header {
-    background: var(--surface);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: blur(10px);
     border-bottom: 1px solid var(--border);
   }
 
@@ -143,57 +244,58 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
+    justify-content: space-between;
     gap: 12px 24px;
-    padding-block: 14px;
+    padding-block: 12px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 800;
+    font-size: 1.15rem;
+    flex: none;
   }
 
   .brand-name {
-    font-size: 1.3rem;
+    font-size: 1.18rem;
     font-weight: 800;
     line-height: 1.15;
   }
 
   .brand-sub {
     color: var(--muted);
-    font-size: 0.88rem;
-  }
-
-  .site-nav {
-    display: flex;
-    gap: 4px;
-    margin-left: auto;
-  }
-
-  .site-nav a {
-    display: inline-flex;
-    align-items: center;
-    min-height: 44px;
-    padding: 10px 14px;
-    border-radius: 6px;
-    color: var(--text);
-    font-weight: 600;
-    text-decoration: none;
-  }
-
-  .site-nav a:hover {
-    background: var(--surface-muted);
+    font-size: 0.84rem;
   }
 
   .theme-toggle {
     display: flex;
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 8px;
     overflow: hidden;
   }
 
   .theme-toggle button {
-    min-height: 44px;
-    min-width: 76px;
-    padding: 10px 14px;
+    min-height: 40px;
+    min-width: 72px;
+    padding: 8px 14px;
     border: none;
     background: var(--surface);
     color: var(--text);
     font-weight: 600;
+    font-size: 0.88rem;
   }
 
   .theme-toggle button + button {
@@ -212,22 +314,177 @@
   .main {
     display: flex;
     flex-direction: column;
-    gap: 24px;
-    padding-block: 24px 32px;
+    gap: 20px;
+    padding-block: 24px 36px;
+  }
+
+  .hero {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    justify-content: space-between;
+    gap: 20px 32px;
+  }
+
+  .hero-copy {
+    flex: 1 1 420px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .eyebrow {
+    color: var(--accent);
+    font-weight: 700;
+    font-size: 0.82rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .hero h1 {
+    font-size: clamp(1.55rem, 3.2vw, 2.25rem);
+    letter-spacing: -0.025em;
+  }
+
+  .hero-sub {
+    color: var(--muted);
+    max-width: 68ch;
+  }
+
+  .hero-stats {
+    display: flex;
+    gap: 12px;
+    margin: 0;
+    flex: none;
+  }
+
+  .hero-stats > div {
+    min-width: 108px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .hero-stats dt {
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 600;
+  }
+
+  .hero-stats dd {
+    margin: 0;
+    font-size: 1.55rem;
+    font-weight: 800;
+    line-height: 1.15;
+  }
+
+  .studio-tabs {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(172px, 100%), 1fr));
+    gap: 10px;
+  }
+
+  .studio-tab {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    background: var(--surface);
+    color: var(--text);
+    text-align: left;
+    transition:
+      border-color 140ms ease,
+      background-color 140ms ease,
+      transform 80ms ease;
+  }
+
+  .studio-tab:hover {
+    background: var(--surface-muted);
+    border-color: var(--border-strong);
+  }
+
+  .studio-tab:active {
+    transform: translateY(1px);
+  }
+
+  .studio-tab.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+
+  .tab-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    background: var(--surface-muted);
+    color: var(--muted);
+    font-size: 0.9rem;
+    font-weight: 700;
+    flex: none;
+  }
+
+  .studio-tab.active .tab-icon {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .tab-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .tab-label {
+    font-weight: 700;
+    font-size: 0.96rem;
+    line-height: 1.25;
+  }
+
+  .tab-hint {
+    color: var(--muted);
+    font-size: 0.78rem;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .tab-panel {
+    min-width: 0;
   }
 
   .site-footer {
     border-top: 1px solid var(--border);
     padding-block: 20px 28px;
     color: var(--muted);
-    font-size: 0.92rem;
+    font-size: 0.9rem;
   }
 
-  @media (max-width: 560px) {
-    .site-nav {
-      margin-left: 0;
-      order: 3;
+  .footer-inner {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px 24px;
+  }
+
+  .footer-note {
+    font-size: 0.84rem;
+  }
+
+  @media (max-width: 640px) {
+    .hero-stats {
       width: 100%;
+    }
+
+    .hero-stats > div {
+      flex: 1;
+      min-width: 0;
     }
 
     .theme-toggle {

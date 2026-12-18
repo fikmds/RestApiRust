@@ -5,9 +5,13 @@
 //! ([`crate::modules::loader`]); [`Plugin`] and [`PluginBuilder`] are
 //! re-exported here so plugins have one import path.
 
+pub mod downloader;
+pub mod facts;
 pub mod items;
 pub mod params;
+pub mod search;
 pub mod system;
+pub mod tools;
 
 pub use crate::modules::loader::{Plugin, PluginBuilder};
 pub use params::{EndpointMeta, HttpMethod, ParamDef};

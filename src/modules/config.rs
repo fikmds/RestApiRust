@@ -28,6 +28,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use thiserror::Error;
 
 pub use crate::modules::limit::LimitConfig;
+pub use crate::modules::upstream::UpstreamConfig;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 3000;
@@ -62,6 +63,7 @@ pub struct Config {
     /// otomatis `frontend/dist` relatif CWD lalu ancestor exe.
     pub static_dir: Option<String>,
     pub limits: LimitConfig,
+    pub upstream: UpstreamConfig,
 }
 
 impl Default for Config {
@@ -71,6 +73,7 @@ impl Default for Config {
             port: DEFAULT_PORT,
             static_dir: None,
             limits: LimitConfig::default(),
+            upstream: UpstreamConfig::default(),
         }
     }
 }
@@ -187,6 +190,7 @@ impl Config {
             port,
             static_dir,
             limits,
+            upstream: UpstreamConfig::default(),
         })
     }
 

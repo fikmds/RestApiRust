@@ -6,3 +6,9 @@
 # Frontend (Svelte + Vite)
 frontend/node_modules/
 frontend/dist/
+
+# Runtime wrapper (PID/log)
+.run/
+
+# Artefak tooling lokal
+.freepi/

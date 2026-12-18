@@ -21,7 +21,7 @@ use crate::plugins::params::{EndpointMeta, HttpMethod};
 const API_NAME: &str = env!("CARGO_PKG_NAME");
 const API_VERSION: &str = env!("CARGO_PKG_VERSION");
 const API_DESCRIPTION: &str =
-    "REST API Rust + Axum dengan plugin registry sebagai sumber kebenaran endpoint.";
+    "REST API All-in-One multi-fungsi (Downloader, Search, Facts, Tools, Items) berbasis Rust + Axum dengan plugin registry.";
 
 /// Method yang diterima filter `method` katalog, untuk pesan error.
 const ALLOWED_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE";
@@ -30,7 +30,10 @@ const ALLOWED_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRA
 pub(crate) struct ApiInfo {
     name: &'static str,
     version: &'static str,
+    mode: &'static str,
     description: &'static str,
+    total_endpoints: usize,
+    categories: Vec<String>,
     endpoints_url: &'static str,
     health_url: &'static str,
     frontend_url: &'static str,
@@ -38,11 +41,20 @@ pub(crate) struct ApiInfo {
 
 /// `GET /api` — info API. Root `/` sekarang milik frontend, jadi info API
 /// pindah ke sini dan menunjuk balik ke frontend lewat `frontend_url`.
-pub(crate) async fn api_info() -> Json<SuccessEnvelope<ApiInfo>> {
+pub(crate) async fn api_info(State(state): State<AppState>) -> Json<SuccessEnvelope<ApiInfo>> {
+    let mut categories: Vec<String> = Vec::new();
+    for ep in state.registry.endpoints() {
+        if !categories.contains(&ep.category) {
+            categories.push(ep.category.clone());
+        }
+    }
     ok(ApiInfo {
         name: API_NAME,
         version: API_VERSION,
+        mode: "all-in-one",
         description: API_DESCRIPTION,
+        total_endpoints: state.registry.len(),
+        categories,
         endpoints_url: "/api/endpoints",
         health_url: "/api/health",
         frontend_url: "/",

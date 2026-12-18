@@ -23,6 +23,7 @@ use tokio::sync::RwLock;
 
 use crate::modules::limit::LimitConfig;
 use crate::modules::registry::Registry;
+use crate::modules::upstream::{UpstreamClient, UpstreamConfig};
 use crate::plugins::items::Item;
 
 #[derive(Clone)]
@@ -31,6 +32,7 @@ pub struct AppState {
     pub next_id: Arc<AtomicU64>,
     pub registry: Arc<Registry>,
     pub limits: Arc<LimitConfig>,
+    pub upstream: UpstreamClient,
 }
 
 impl AppState {
@@ -42,11 +44,21 @@ impl AppState {
 
     /// State baru dengan limits eksplisit dari konfigurasi aplikasi.
     pub fn with_limits(registry: Arc<Registry>, limits: Arc<LimitConfig>) -> Self {
+        Self::with_config(registry, limits, Arc::new(UpstreamConfig::default()))
+    }
+
+    /// State baru dengan limits dan konfigurasi upstream eksplisit.
+    pub fn with_config(
+        registry: Arc<Registry>,
+        limits: Arc<LimitConfig>,
+        upstream: Arc<UpstreamConfig>,
+    ) -> Self {
         Self {
             items: Arc::new(RwLock::new(BTreeMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             registry,
             limits,
+            upstream: UpstreamClient::new(upstream),
         }
     }
 

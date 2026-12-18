@@ -1,9 +1,11 @@
 # Rust Axum REST API
 
-REST API pakai **Rust + Axum** dengan arsitektur **plugin-based**: tiap
-kelompok endpoint hidup sebagai plugin yang mendaftarkan route sekaligus
-metadata-nya ke satu registry. Di atasnya ada **dashboard frontend
-Svelte 5 + Vite** yang disajikan server yang sama dari root `/`.
+REST API **All-in-One** pakai **Rust + Axum** dengan arsitektur
+**plugin-based**: tiap kelompok endpoint hidup sebagai plugin yang
+mendaftarkan route sekaligus metadata-nya ke satu registry. Plugin yang
+aktif: `system`, `items`, `downloader`, `search`, `facts`, dan `tools`
+(total 33 endpoint). Di atasnya ada **dashboard frontend Svelte 5 + Vite**
+berbentuk studio all-in-one yang disajikan server yang sama dari root `/`.
 
 Data item disimpan **in-memory** saja. Artinya data hilang setiap server
 restart. Proyek ini **belum ada database dan belum ada auth**; fokusnya di
@@ -34,16 +36,18 @@ rust-axum-rest-api/
 │   ├── tsconfig.node.json
 │   ├── vite.config.ts     # dev/preview proxy /api -> 127.0.0.1:3000
 │   ├── public/
-│   │   └── theme-init.js  # inisialisasi tema sebelum render
+│   │   ├── theme-init.js  # inisialisasi tema sebelum render
+│   │   └── favicon.svg
 │   └── src/
 │       ├── main.ts
-│       ├── App.svelte
+│       ├── App.svelte     # shell studio + tab Downloader/Search/Fakta/Tools/Items/Explorer
 │       ├── app.css
 │       ├── vite-env.d.ts
 │       └── lib/
 │           ├── api.ts, format.ts, types.ts
-│           └── components/  # EndpointExplorer, HealthStrip, ItemsPanel,
-│                            # MethodChip, TryIt (.svelte)
+│           └── components/  # DownloaderStudio, SearchStudio, FactsStudio,
+│                            # ToolsStudio, ItemsPanel, EndpointExplorer,
+│                            # HealthStrip, ApiInspector, MethodChip, TryIt
 │   # hasil build: frontend/dist/ (tidak di-commit)
 ├── src/
 │   ├── main.rs            # entry point tipis
@@ -60,22 +64,20 @@ rust-axum-rest-api/
 │   │   ├── registry.rs    # registry metadata + validasinya
 │   │   ├── response.rs    # success envelope + pagination
 │   │   ├── state.rs       # AppState bersama
+│   │   ├── upstream.rs    # HTTP client eksternal + proteksi SSRF & DNS pinning
 │   │   └── validation.rs  # validasi field -> errors[{field,code,message}]
 │   └── plugins/
 │       ├── mod.rs         # deklarasi kategori plugin
 │       ├── params.rs      # typed params: HttpMethod, ParamDef, EndpointMeta
-│       ├── system/        # plugin+kategori system (4 endpoint)
-│       │   ├── mod.rs
-│       │   ├── routes.rs  # builder.route(meta, handler) + metadata
-│       │   └── handlers.rs
-│       └── items/         # plugin+kategori items (9 endpoint)
-│           ├── mod.rs
-│           ├── routes.rs  # builder.route(meta, handler) + konstruktor metadata
-│           ├── handlers.rs
-│           ├── types.rs   # tipe request/response item
-│           └── service.rs # logika + store in-memory item
+│       ├── system/        # plugin system (4 endpoint)
+│       ├── items/         # plugin items (9 endpoint) + store in-memory
+│       ├── downloader/    # plugin downloader (4 endpoint): TikTok, YouTube, extract, probe
+│       ├── search/        # plugin search (6 endpoint): Wikipedia, GitHub, crates, musik, buku, kamus
+│       ├── facts/         # plugin facts (4 endpoint): search, random, onthisday, quotes
+│       └── tools/         # plugin tools (6 endpoint): qr, hash, encode, password, text, time
 └── tests/
     ├── api.rs             # integration test semua method + katalog
+    ├── all_in_one.rs      # integration test offline/mock untuk plugin baru & SSRF
     ├── frontend.rs        # fallback frontend/API 404
     ├── limits.rs          # rate limit, konkurensi, timeout, body limit
     ├── registry.rs        # test kontrak registry/loader
@@ -96,7 +98,8 @@ Peran masing-masing:
 
 ## Kenapa Svelte 5 + Vite
 
-Dashboard ini kecil: daftar item, CRUD, katalog endpoint, status health.
+Dashboard ini sekarang berupa studio all-in-one: downloader, multi-source
+search, fakta, dev tools, CRUD item, katalog endpoint, dan status health.
 Pilihannya jatuh ke Svelte 5 + Vite karena bundle-nya paling ringan dan
 toolchain-nya sudah siap di mesin deploy (Node 22), tanpa perlu target
 WebAssembly. Perbandingan buktinya (detail + sumber di
@@ -110,11 +113,10 @@ WebAssembly. Perbandingan buktinya (detail + sumber di
 | Dioxus (web/WASM) | 220-320 kB brotli | Sama, butuh toolchain wasm. |
 | Yew (WASM) | 260-400 kB brotli | Paling berat untuk dashboard sekecil ini. |
 
-Ukuran Svelte di atas sudah angka build lokal nyata (svelte 5.61,
-vite 8.4.2): JS **32,13 kB gzip**, CSS **3,72 kB gzip**, `index.html`
-**0,46 kB gzip**, `theme-init.js` **416 B**, total **36,2 kB gzip**.
-Sedikit di atas estimasi awal 16-30 kB, tetap jauh di bawah React
-69,5 kB dan kandidat WASM 180 kB+ brotli.
+Ukuran dashboard awal (2026-12-14) 36,2 kB gzip. Setelah redesign
+all-in-one studio: JS **51,1 kB gzip**, CSS **6,4 kB gzip**, `index.html`
+**0,5 kB gzip**, total sekitar **58 kB gzip** — masih jauh di bawah
+kandidat WASM 180 kB+ brotli.
 
 ## Cara menjalankan
 
@@ -173,6 +175,28 @@ npm run dev
 Buka URL yang dicetak Vite (biasanya `http://127.0.0.1:5173`). Untuk
 produksi/demo, pakai cara nomor 2: build sekali, backend menyajikan
 semuanya dari satu port.
+
+### 4. Wrapper operasional (`./restapirust.sh`)
+
+Untuk operasi sehari-hari tersedia wrapper bash di root proyek:
+
+```bash
+./restapirust.sh build          # build frontend + backend release (auto-build saat start bila belum ada)
+./restapirust.sh start          # jalankan server di background + tulis PID/log ke .run/
+./restapirust.sh status         # cek proses dan health check
+./restapirust.sh logs -f        # lihat log server (Ctrl+C untuk keluar)
+./restapirust.sh restart        # stop lalu start
+./restapirust.sh stop           # hentikan server
+./restapirust.sh health         # panggil GET /api/health
+./restapirust.sh run            # jalankan server di foreground
+./restapirust.sh dev            # backend cargo run + Vite dev server (hot reload)
+./restapirust.sh test           # npm run check + cargo fmt --check + clippy + cargo test
+```
+
+Konfigurasi wrapper mengikuti environment atau file `.env` di root proyek
+(`HOST`, `PORT`, `DEV_HOST`, `LINES`; file env lain bisa lewat `ENV_FILE=path`).
+Contoh: `PORT=8080 ./restapirust.sh start`. File runtime ada di `.run/`
+(`restapirust.pid` dan `restapirust.log`) dan sudah di-ignore git.
 
 ## Konfigurasi environment
 
@@ -251,12 +275,13 @@ aturannya sengaja ketat:
 
 ## Daftar endpoint
 
-Ada **13 endpoint API** di katalog registry: **4** dari plugin `system`
-(kategori `system`) dan **9** dari plugin `items` (kategori `items`) —
+Ada **33 endpoint API** di katalog registry: **4** `system`, **9** `items`,
+**4** `downloader`, **6** `search`, **4** `facts`, dan **6** `tools` —
 saat ini `category` selalu sama dengan nama `plugin` pemiliknya. Daftar
-resminya bisa dilihat langsung dari server lewat `GET /api/endpoints`. Root dashboard `GET /`
-**di luar katalog**: itu file statis frontend, bukan endpoint API, jadi
-tidak muncul di `/api/endpoints`.
+resminya beserta metadata parameter bisa dilihat langsung dari server
+lewat `GET /api/endpoints` (dan di tab API Explorer dashboard). Root
+dashboard `GET /` **di luar katalog**: itu file statis frontend, bukan
+endpoint API, jadi tidak muncul di `/api/endpoints`.
 
 | Method | Path | Parameter | Keterangan |
 | --- | --- | --- | --- |
@@ -264,6 +289,26 @@ tidak muncul di `/api/endpoints`.
 | `GET` | `/api/health` | - | Health check, buat memastikan server hidup. |
 | `GET` | `/api/endpoints` | Query opsional (string): `method`, `plugin`, `category`, `search` | Daftar semua endpoint + parameter + method dari registry. Filter digabung AND; `method` case-insensitive, nilai tak dikenal -> `400`; query tak dikenal -> `400`. |
 | `TRACE` | `/api/system/trace` | - | Info trace request yang aman (tanpa echo header, lihat Keputusan desain). |
+| `GET` | `/api/downloader/tiktok` | Query: `url` (wajib), `hd` (bool, default `true`) | Ekstrak metadata + link video TikTok tanpa watermark/HD, cover, statistik, dan audio; fallback oEmbed. |
+| `GET` | `/api/downloader/youtube` | Query: `url` (wajib) | Metadata YouTube, thumbnail sampai maxres, embed URL, format stream langsung bila tersedia. |
+| `GET` | `/api/downloader/extract` | Query: `url` (wajib), `max_links` (integer 1..=100, default 25) | Ekstrak OpenGraph, video/audio/gambar, dan tautan file dari halaman web atau URL file langsung. |
+| `GET` | `/api/downloader/probe` | Query: `url` (wajib) | Inspeksi header/redirect/MIME/ukuran/`Content-Disposition`/Range tanpa mengunduh file. |
+| `GET` | `/api/search/wikipedia` | Query: `q` (wajib), `lang` (`id`\|`en`\|`ms`\|`ja`\|`es`\|`fr`\|`de`, default `id`), `limit` (1..=25, default 10) | Cari artikel Wikipedia multibahasa dengan cuplikan bersih. |
+| `GET` | `/api/search/github` | Query: `q` (wajib), `sort` (`best-match`\|`stars`\|`forks`\|`updated`), `limit` (1..=25) | Cari repositori GitHub publik (stars, forks, bahasa, topik). |
+| `GET` | `/api/search/crates` | Query: `q` (wajib), `limit` (1..=25) | Cari crate Rust di crates.io (versi, deskripsi, unduhan, repo/docs). |
+| `GET` | `/api/search/music` | Query: `q` (wajib), `media` (`music`\|`podcast`\|`musicVideo`\|`audiobook`), `limit` (1..=25) | Cari musik/podcast iTunes + artwork dan preview 30 detik. |
+| `GET` | `/api/search/books` | Query: `q` (wajib), `limit` (1..=25) | Cari buku OpenLibrary (penulis, tahun, ISBN, cover). |
+| `GET` | `/api/search/dictionary` | Query: `word` (wajib) | Definisi bahasa Inggris, fonetik, audio, contoh, dan sinonim. |
+| `GET` | `/api/facts/search` | Query: `q` (wajib), `lang` (`all`\|`id`\|`en`), `category` (`sains`\|`sejarah`\|`teknologi`\|`alam`\|`budaya`\|`unik`), `include_wiki` (bool), `limit` (1..=30) | Cari fakta terkurasi ID/EN + ringkasan Wikipedia. |
+| `GET` | `/api/facts/random` | Query: `lang` (`all`\|`id`\|`en`), `category`, `source` (`auto`\|`curated`\|`live`) | Ambil satu fakta unik acak. |
+| `GET` | `/api/facts/onthisday` | Query: `month` (1..=12), `day` (1..=31), `kind` (`events`\|`births`\|`deaths`\|`holidays`), `lang` (`en`\|`id`), `limit` (1..=25) | Peristiwa sejarah pada tanggal tertentu (default hari ini UTC). |
+| `GET` | `/api/facts/quotes` | Query: `q` (opsional), `lang`, `limit` (1..=20) | Cari atau ambil kutipan inspiratif/teknologi/sains. |
+| `GET` | `/api/tools/qr` | Query: `text` (wajib, maks 1000), `format` (`json`\|`svg`), `size` (128..=1024) | QR Code SVG + Data URI + ASCII (JSON) atau gambar SVG langsung. |
+| `POST` | `/api/tools/hash` | Body: `text` (wajib), `algorithm` (`all`\|`sha256`\|`sha384`\|`sha512`\|`hmac-sha256`), `secret` (wajib untuk HMAC) | Digest hex & base64. |
+| `POST` | `/api/tools/encode` | Body: `input` (wajib), `mode` (`base64-*`, `base64url-*`, `hex-*`, `url-*`, `jwt-decode`) | Encode/decode dan inspeksi JWT tanpa verifikasi tanda tangan. |
+| `GET` | `/api/tools/password` | Query: `format` (`password`\|`uuid`\|`hex`\|`passphrase`), `length` (6..=128), `count` (1..=20), `symbols`/`numbers`/`uppercase` (bool) | Generator CSPRNG + estimasi entropi. |
+| `POST` | `/api/tools/text` | Body: `text` (wajib), `operation` (`analyze`\|`slug`\|`cases`\|`clean`), `deduplicate_lines` (bool) | Statistik teks, slug, konversi huruf, pembersih baris. |
+| `GET` | `/api/tools/time` | Query: `input` (opsional; `now`, unix detik/ms, RFC3339, `YYYY-MM-DD`) | Konversi ke UTC/WIB/WITA/WIT + weekday/kabisat. |
 | `GET` | `/api/items` | Query opsional: `page` (integer, default 1), `per_page` (integer, default 20, 1..`LIMIT_MAX_PER_PAGE`), `search` (string, maks 100 char), `sort` (`id`\|`name`\|`quantity`\|`created_at`, default `id`), `order` (`asc`\|`desc`, default `asc`), `tag` (string, maks 50 char, filter tag eksak case-insensitive), `has_description` (`true`\|`false`) | Daftar item dengan pagination, pencarian substring case-insensitive (name/description/tags), dan pengurutan. |
 | `POST` | `/api/items` | Body JSON: `name` (string, **wajib**, maks 100 char), `description` (string/null, opsional, maks 500), `quantity` (integer, opsional, default 0, maks 1.000.000), `tags` (array string, opsional, default `[]`, maks 10 x 50 char) | Buat item baru -> `201` + header `Location: /api/items/{id}`. |
 | `GET` | `/api/items/{id}` | Path: `id` (integer positif, wajib) | Ambil satu item; tidak ada -> `404`. |
@@ -606,13 +651,14 @@ Test mencakup semua method di resource items, katalog `/api/endpoints`
 (termasuk metadata parameter persis per endpoint dan filter
 method/plugin/category/search), penolakan duplikat/template konflik di
 registry, bentuk error yang konsisten (400/404/405/408/413/415/422/429/
-503), validasi `errors[{field,code,message}]`, dan TRACE yang tidak
-meng-echo header.
+503), validasi `errors[{field,code,message}]`, TRACE yang tidak
+meng-echo header, serta plugin all-in-one (`tools`, `facts`, `search`,
+`downloader`) dengan upstream tiruan offline dan proteksi SSRF.
 
-Jumlah test final: **124 lulus, 0 gagal** (`cargo test` di dekstop
-2026-12-14: lib 68, api 29, frontend 8, limits 11, registry 8, plus
-1 doc-test ignored bawaan lama). Ukuran bundle frontend terukur:
-36,2 kB gzip total (rincian di bagian Kenapa Svelte 5 + Vite).
+Jumlah test final: **131 lulus, 0 gagal** (`cargo test`: lib 71,
+all_in_one 4, api 29, frontend 8, limits 11, registry 8, plus 1 doc-test
+ignored). Ukuran bundle frontend terukur: sekitar 58 kB gzip total
+(rincian di bagian Kenapa Svelte 5 + Vite).
 
 ## Deploy (dekstop, ringkas)
 

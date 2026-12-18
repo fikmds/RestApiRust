@@ -738,12 +738,32 @@ async fn endpoints_catalog_is_complete_and_well_formed() {
         "total must match the number of entries: {body}"
     );
 
-    // The full contract surface: 4 system + 9 items endpoints.
+    // The full contract surface: 4 system + 4 downloader + 6 search + 4 facts + 6 tools + 9 items = 33 endpoints.
     let expected: BTreeSet<(String, String)> = [
         ("GET", "/api"),
         ("GET", "/api/health"),
         ("GET", "/api/endpoints"),
         ("TRACE", "/api/system/trace"),
+        ("GET", "/api/downloader/tiktok"),
+        ("GET", "/api/downloader/youtube"),
+        ("GET", "/api/downloader/extract"),
+        ("GET", "/api/downloader/probe"),
+        ("GET", "/api/search/wikipedia"),
+        ("GET", "/api/search/github"),
+        ("GET", "/api/search/crates"),
+        ("GET", "/api/search/music"),
+        ("GET", "/api/search/books"),
+        ("GET", "/api/search/dictionary"),
+        ("GET", "/api/facts/search"),
+        ("GET", "/api/facts/random"),
+        ("GET", "/api/facts/onthisday"),
+        ("GET", "/api/facts/quotes"),
+        ("GET", "/api/tools/qr"),
+        ("POST", "/api/tools/hash"),
+        ("POST", "/api/tools/encode"),
+        ("GET", "/api/tools/password"),
+        ("POST", "/api/tools/text"),
+        ("GET", "/api/tools/time"),
         ("GET", "/api/items"),
         ("POST", "/api/items"),
         ("OPTIONS", "/api/items"),
@@ -767,7 +787,7 @@ async fn endpoints_catalog_is_complete_and_well_formed() {
         })
         .collect();
     assert_eq!(actual, expected, "body: {body}");
-    assert_eq!(entries.len(), 13, "body: {body}");
+    assert_eq!(entries.len(), 33, "body: {body}");
 
     // Every HTTP method in the contract appears at least once.
     let methods: BTreeSet<&str> = entries
@@ -795,11 +815,13 @@ async fn endpoints_catalog_is_complete_and_well_formed() {
             );
         }
         assert!(
-            ["system", "items"].contains(&entry["plugin"].as_str().expect("plugin")),
+            ["system", "downloader", "search", "facts", "tools", "items"]
+                .contains(&entry["plugin"].as_str().expect("plugin")),
             "unknown plugin in entry: {entry}"
         );
         assert!(
-            ["system", "items"].contains(&entry["category"].as_str().expect("category")),
+            ["system", "downloader", "search", "facts", "tools", "items"]
+                .contains(&entry["category"].as_str().expect("category")),
             "unknown category in entry: {entry}"
         );
         let params = entry["params"]
@@ -876,15 +898,17 @@ async fn endpoints_param_metadata_matches_contract() {
 async fn endpoints_filters_by_method_plugin_category_and_search() {
     let app = build_app();
 
-    // method=POST: only POST entries (exactly the create endpoint).
+    // method=POST: all POST endpoints (tools hash/encode/text + items create).
     let (status, _headers, body) = request(&app, "GET", "/api/endpoints?method=POST", None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_success(&body);
     let entries = endpoint_entries(&body);
     assert_eq!(body["data"]["total"], json!(entries.len()), "body: {body}");
-    assert_eq!(entries.len(), 1, "body: {body}");
+    assert_eq!(entries.len(), 4, "body: {body}");
     assert!(entries.iter().all(|entry| entry["method"] == json!("POST")));
-    assert_eq!(entries[0]["path"], json!("/api/items"));
+    assert!(entries
+        .iter()
+        .any(|entry| entry["path"] == json!("/api/items")));
 
     // The method filter is case-insensitive.
     let (status, _headers, body) = request(&app, "GET", "/api/endpoints?method=get", None).await;
@@ -1143,6 +1167,141 @@ async fn endpoints_param_metadata_is_exact_per_endpoint() {
             ],
         ),
         ("TRACE", "/api/system/trace", &[]),
+        (
+            "GET",
+            "/api/downloader/tiktok",
+            &["query:url:string:true", "query:hd:boolean:false"],
+        ),
+        ("GET", "/api/downloader/youtube", &["query:url:string:true"]),
+        (
+            "GET",
+            "/api/downloader/extract",
+            &["query:url:string:true", "query:max_links:integer:false"],
+        ),
+        ("GET", "/api/downloader/probe", &["query:url:string:true"]),
+        (
+            "GET",
+            "/api/search/wikipedia",
+            &[
+                "query:q:string:true",
+                "query:lang:string:false",
+                "query:limit:integer:false",
+            ],
+        ),
+        (
+            "GET",
+            "/api/search/github",
+            &[
+                "query:q:string:true",
+                "query:sort:string:false",
+                "query:limit:integer:false",
+            ],
+        ),
+        (
+            "GET",
+            "/api/search/crates",
+            &["query:q:string:true", "query:limit:integer:false"],
+        ),
+        (
+            "GET",
+            "/api/search/music",
+            &[
+                "query:q:string:true",
+                "query:media:string:false",
+                "query:limit:integer:false",
+            ],
+        ),
+        (
+            "GET",
+            "/api/search/books",
+            &["query:q:string:true", "query:limit:integer:false"],
+        ),
+        ("GET", "/api/search/dictionary", &["query:word:string:true"]),
+        (
+            "GET",
+            "/api/facts/search",
+            &[
+                "query:q:string:true",
+                "query:lang:string:false",
+                "query:category:string:false",
+                "query:include_wiki:boolean:false",
+                "query:limit:integer:false",
+            ],
+        ),
+        (
+            "GET",
+            "/api/facts/random",
+            &[
+                "query:lang:string:false",
+                "query:category:string:false",
+                "query:source:string:false",
+            ],
+        ),
+        (
+            "GET",
+            "/api/facts/onthisday",
+            &[
+                "query:month:integer:false",
+                "query:day:integer:false",
+                "query:kind:string:false",
+                "query:lang:string:false",
+                "query:limit:integer:false",
+            ],
+        ),
+        (
+            "GET",
+            "/api/facts/quotes",
+            &[
+                "query:q:string:false",
+                "query:lang:string:false",
+                "query:limit:integer:false",
+            ],
+        ),
+        (
+            "GET",
+            "/api/tools/qr",
+            &[
+                "query:text:string:true",
+                "query:format:string:false",
+                "query:size:integer:false",
+            ],
+        ),
+        (
+            "POST",
+            "/api/tools/hash",
+            &[
+                "body:text:string:true",
+                "body:algorithm:string:false",
+                "body:secret:string:false",
+            ],
+        ),
+        (
+            "POST",
+            "/api/tools/encode",
+            &["body:input:string:true", "body:mode:string:true"],
+        ),
+        (
+            "GET",
+            "/api/tools/password",
+            &[
+                "query:format:string:false",
+                "query:length:integer:false",
+                "query:count:integer:false",
+                "query:symbols:boolean:false",
+                "query:numbers:boolean:false",
+                "query:uppercase:boolean:false",
+            ],
+        ),
+        (
+            "POST",
+            "/api/tools/text",
+            &[
+                "body:text:string:true",
+                "body:operation:string:false",
+                "body:deduplicate_lines:boolean:false",
+            ],
+        ),
+        ("GET", "/api/tools/time", &["query:input:string:false"]),
         (
             "GET",
             "/api/items",

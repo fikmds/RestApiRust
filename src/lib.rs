@@ -22,7 +22,10 @@ use modules::limit::LimitState;
 use modules::loader::load_plugins;
 use modules::middleware::RequestId;
 use modules::state::AppState;
-use plugins::{items::ItemsPlugin, system::SystemPlugin};
+use plugins::{
+    downloader::DownloaderPlugin, facts::FactsPlugin, items::ItemsPlugin, search::SearchPlugin,
+    system::SystemPlugin, tools::ToolsPlugin,
+};
 
 pub use modules::config::Config;
 pub use modules::limit::LimitConfig;
@@ -48,12 +51,20 @@ pub fn build_app() -> Router {
 /// semaphores, frontend directory) is created fresh per call, so two
 /// instances in one process never share limits or data.
 pub fn build_app_with_config(config: Config) -> Router {
-    let (router, registry) = load_plugins(vec![Box::new(SystemPlugin), Box::new(ItemsPlugin)])
-        .expect("failed to load plugins: registry error");
+    let (router, registry) = load_plugins(vec![
+        Box::new(SystemPlugin),
+        Box::new(DownloaderPlugin),
+        Box::new(SearchPlugin),
+        Box::new(FactsPlugin),
+        Box::new(ToolsPlugin),
+        Box::new(ItemsPlugin),
+    ])
+    .expect("failed to load plugins: registry error");
 
     let registry = Arc::new(registry);
     let limits = Arc::new(config.limits.clone());
-    let state = AppState::with_limits(registry.clone(), limits.clone());
+    let upstream = Arc::new(config.upstream.clone());
+    let state = AppState::with_config(registry.clone(), limits.clone(), upstream);
     let limit_state = Arc::new(LimitState::new(limits.clone()));
     let frontend = Arc::new(Frontend::discover(config.static_dir.as_deref()));
 

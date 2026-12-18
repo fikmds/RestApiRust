@@ -96,7 +96,7 @@ pub async fn request_id(mut request: Request, next: Next) -> Response {
 // ---------------------------------------------------------------------------
 
 const CSP_HTML: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-    img-src 'self' data:; connect-src 'self'; base-uri 'none'; \
+    img-src 'self' data: https:; media-src 'self' https:; connect-src 'self'; base-uri 'none'; \
     form-action 'none'; frame-ancestors 'none'; object-src 'none'";
 const CSP_JSON: &str = "default-src 'none'; sandbox; frame-ancestors 'none'";
 const CSP_OTHER: &str = "default-src 'none'; frame-ancestors 'none'";

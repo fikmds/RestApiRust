@@ -15,6 +15,7 @@ pub mod middleware;
 pub mod registry;
 pub mod response;
 pub mod state;
+pub mod upstream;
 pub mod validation;
 
 pub use config::{Config, ConfigError};
@@ -25,4 +26,5 @@ pub use limit::{LimitConfig, LimitState, RateClass, RateLimiter};
 pub use loader::{load_plugins, Plugin, PluginBuilder};
 pub use registry::{Registry, RegistryError};
 pub use state::AppState;
+pub use upstream::{UpstreamClient, UpstreamConfig, UpstreamError};
 pub use validation::{FieldError, ValidateBody, ValidateQuery, ValidationErrors};
