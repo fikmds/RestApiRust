@@ -30,17 +30,25 @@
 //!   `{retry_after_seconds, limit, window_seconds: 60}`, `Retry-After`
 //!   (seconds, >= 1), `x-ratelimit-limit` of the binding bucket, and
 //!   `x-ratelimit-remaining: 0`.
+//! - A 413 from the body limit (declared `Content-Length` guard or the
+//!   body extractor) still carries the `x-ratelimit-*` headers: the
+//!   request consumed write quota before being rejected.
+//! - The global request timeout answers 504 `GATEWAY_TIMEOUT` (unit
+//!   test in `src/modules/limit.rs`), not 408.
 
 mod common;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use axum::http::{header, StatusCode};
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
+use http_body_util::BodyExt;
 use rust_axum_rest_api::build_app_with_config;
 use rust_axum_rest_api::modules::config::{Config, LimitConfig};
 use serde_json::json;
+use tower::ServiceExt;
 
 use common::{
     assert_error_shape, hashed_asset_path, header_str, request_json, require_frontend_dist,
@@ -72,6 +80,39 @@ fn peer(ip: IpAddr) -> Option<SocketAddr> {
 
 fn ipv4(last: u8) -> Option<SocketAddr> {
     peer(IpAddr::V4(Ipv4Addr::new(203, 0, 113, last)))
+}
+
+/// Sends a request with explicit headers (the shared helpers cannot
+/// declare a `Content-Length` larger than the actual body, which is
+/// what the early body-limit guard keys on).
+async fn send_with_headers(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, serde_json::Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder
+        .body(Body::from(body.to_string()))
+        .expect("request must build");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router must not fail at the service layer");
+    let (parts, body) = response.into_parts();
+    let bytes = body
+        .collect()
+        .await
+        .expect("response body must collect")
+        .to_bytes();
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).expect("response body must be JSON");
+    (parts.status, parts.headers, value)
 }
 
 #[tokio::test]
@@ -454,7 +495,7 @@ async fn body_limit_comes_from_config() {
     // The same padded body is rejected under the default limit.
     let app = app_with_limits(LimitConfig::default());
     let padded = format!("{{\"name\":\"Kopi\"}}{}", " ".repeat(20_000));
-    let (status, _h, bytes) = send_raw(
+    let (status, headers, bytes) = send_raw(
         &app,
         "POST",
         "/api/items",
@@ -465,4 +506,43 @@ async fn body_limit_comes_from_config() {
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("413 body must be JSON");
     assert_eq!(assert_error_shape(&body), "PAYLOAD_TOO_LARGE");
+    // The extractor 413 consumed write quota, so it carries the
+    // rate-limit headers like any allowed write.
+    assert_eq!(header_str(&headers, "x-ratelimit-limit"), "60");
+    assert!(headers.contains_key("x-ratelimit-remaining"));
+    assert!(headers.contains_key("x-ratelimit-reset"));
+}
+
+#[tokio::test]
+async fn body_limit_guard_413_carries_rate_limit_headers() {
+    // Declared Content-Length over the limit: rejected by the early
+    // guard before the body is read, but inside the rate limit, so
+    // the 413 still reports the write bucket it consumed.
+    let app = app_with_limits(LimitConfig::default());
+    let (status, headers, body) = send_with_headers(
+        &app,
+        "POST",
+        "/api/items",
+        "{\"name\":\"Kopi\"}",
+        &[
+            ("content-type", "application/json"),
+            ("content-length", "999999"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "body: {body}");
+    assert_eq!(assert_error_shape(&body), "PAYLOAD_TOO_LARGE");
+    assert_eq!(header_str(&headers, "x-ratelimit-limit"), "60");
+    assert_eq!(header_str(&headers, "x-ratelimit-remaining"), "59");
+    assert!(headers.contains_key("x-ratelimit-reset"));
+    assert_eq!(
+        header_str(&headers, header::CACHE_CONTROL.as_str()),
+        "no-store",
+        "413 must not be cached"
+    );
+    assert_eq!(
+        body["meta"]["request_id"],
+        json!(header_str(&headers, "x-request-id")),
+        "413 meta.request_id must equal the header: {body}"
+    );
 }

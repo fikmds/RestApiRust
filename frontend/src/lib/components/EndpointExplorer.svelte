@@ -67,7 +67,12 @@
   };
 </script>
 
-<section class="panel" id="endpoint" aria-labelledby="endpoint-title">
+<section
+  class="panel"
+  id="endpoint"
+  aria-labelledby="endpoint-title"
+  aria-busy={catalogState === 'loading'}
+>
   <div class="section-head">
     <h2 id="endpoint-title">Endpoint</h2>
     <p>
@@ -148,6 +153,9 @@
           Tidak ada endpoint yang cocok dengan filter ini. Longgarkan kata
           kunci atau reset filter.
         </p>
+        <button type="button" class="btn btn-small retry" onclick={resetFilters}>
+          Reset filter
+        </button>
       </div>
     {:else}
       <div class="explorer">
@@ -396,7 +404,6 @@
 
   .table-wrap {
     margin-top: 16px;
-    overflow-x: auto;
   }
 
   .param-table {
@@ -406,6 +413,11 @@
   .param-table th,
   .param-table td {
     padding-inline: 8px;
+    overflow-wrap: anywhere;
+  }
+
+  .param-table th {
+    white-space: normal;
   }
 
   .param-table th:nth-child(1) {
@@ -433,7 +445,7 @@
   }
 
   .param-table td:nth-child(-n + 4) {
-    white-space: nowrap;
+    white-space: normal;
   }
 
   .param-table th:nth-child(5),

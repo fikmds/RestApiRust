@@ -11,7 +11,8 @@
 //!   no-cache`; HEAD has an empty body and the GET content-length.
 //! - SPA fallback: unknown non-API GET/HEAD paths serve the same index.
 //! - The fallback never swallows `/api`: unknown API paths stay 404
-//!   JSON envelopes, API responses are `Cache-Control: no-store`.
+//!   JSON envelopes. API `Cache-Control` is per route (`/api` public
+//!   60s, `/api/endpoints` public 300s, health/items/errors no-store).
 //! - Hashed assets (`/assets/<name>-<hash>.js|css`) are immutable:
 //!   `Cache-Control: public, max-age=31536000, immutable`.
 //! - Non-GET/HEAD methods on frontend paths -> 405 + `Allow`.
@@ -179,7 +180,7 @@ async fn spa_fallback_never_swallows_api_paths() {
     assert_eq!(body["success"], json!(true), "body: {body}");
     assert_eq!(
         header_str(&headers, header::CACHE_CONTROL.as_str()),
-        "no-store"
+        "public, max-age=60"
     );
 }
 
@@ -248,19 +249,29 @@ async fn missing_hashed_asset_is_404_not_spa_index() {
         !body.contains("<!doctype html"),
         "missing asset body must not be the index HTML"
     );
+    assert_eq!(
+        header_str(&headers, header::CACHE_CONTROL.as_str()),
+        "no-store",
+        "a 404 asset must not be cached as immutable"
+    );
 }
 
 #[tokio::test]
-async fn api_responses_are_no_store_while_index_is_no_cache() {
+async fn api_cache_control_is_per_route_while_index_is_no_cache() {
     let app = frontend_app();
 
-    for uri in ["/api", "/api/health", "/api/endpoints", "/api/items"] {
+    for (uri, expected) in [
+        ("/api", "public, max-age=60"),
+        ("/api/health", "no-store"),
+        ("/api/endpoints", "public, max-age=300"),
+        ("/api/items", "no-store"),
+    ] {
         let (status, headers, body) = request_json(&app, "GET", uri, None, None).await;
         assert_eq!(status, StatusCode::OK, "GET {uri} body: {body}");
         assert_eq!(
             header_str(&headers, header::CACHE_CONTROL.as_str()),
-            "no-store",
-            "GET {uri} must be no-store"
+            expected,
+            "GET {uri} cache-control"
         );
     }
 

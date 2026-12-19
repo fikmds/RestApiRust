@@ -60,7 +60,7 @@ rust-axum-rest-api/
 │   │   ├── frontend.rs    # sajikan file statis dashboard di root + fallback SPA
 │   │   ├── limit.rs       # rate limit + limit konkurensi per IP/global
 │   │   ├── loader.rs      # loader plugin (route + metadata bersamaan)
-│   │   ├── middleware.rs  # x-request-id, security headers, query guard, head strip
+│   │   ├── middleware.rs  # x-request-id, CORS, security/cache headers, query guard, head strip
 │   │   ├── registry.rs    # registry metadata + validasinya
 │   │   ├── response.rs    # success envelope + pagination
 │   │   ├── state.rs       # AppState bersama
@@ -160,7 +160,7 @@ kalau dist belum ada.
 
 Untuk utak-atik dashboard dengan hot reload, jalankan backend dan Vite
 dev server berdampingan. Vite mem-proxy request `/api` ke backend, jadi
-dashboard dev tetap bicara ke API yang sama tanpa masalah CORS:
+dashboard dev tetap bicara ke API yang sama (proxy Vite, atau CORS API di bawah):
 
 ```bash
 # terminal 1: backend
@@ -204,7 +204,7 @@ Semua pengaturan dibaca dari environment variable saat startup
 (`src/modules/config.rs`, default limit di `src/modules/limit.rs`).
 Variabel yang tidak diset atau kosong memakai default; nilai yang diset
 tapi tidak valid (bukan angka, di luar range, IP rusak, boolean tidak
-dikenal) membuat server **gagal start** (panic dengan pesan error), bukan
+dikenal, origin CORS rusak) membuat server **gagal start** (panic dengan pesan error), bukan
 diam-diam pakai default. Satuan rate limit adalah **request per menit**,
 dengan token bucket: burst awal sebesar limit, refill `limit/60` token
 per detik. Kelasnya: `list` hanya `GET /api/items`; `read` untuk
@@ -219,6 +219,7 @@ limit rate/konkurensi sah dan berarti menolak semua request kelas itu.
 | `PORT` | `3000` | `0`-`65535` | Port server. `0` = port bebas pilihan OS. |
 | `STATIC_DIR` | tidak diset (cari otomatis) | path folder | Folder hasil build frontend yang disajikan di root `/`. Tidak diset = cari `frontend/dist` relatif CWD lalu ancestor executable. Hilang/tanpa `index.html` = frontend 404 envelope, API tetap jalan (lihat Cara menjalankan). |
 | `RUST_LOG` | `info` | filter `tracing` | Level/filter log, misalnya `debug` atau `rust_axum_rest_api=debug,tower_http=info`. |
+| `CORS_ALLOWED_ORIGINS` | `*` | `*` sendirian, atau daftar origin `http(s)://host[:port]` dipisah koma tanpa path | Origin yang boleh membaca API dari browser cross-origin. Default `*` = semua origin **tanpa credentials**. Origin spesifik dicocokkan persis (scheme+host+port); credentials tidak pernah diaktifkan. Contoh: `https://app.example.com,http://localhost:5173`. Nilai rusak (path, userinfo, wildcard subdomain, `*` dicampur origin lain) membuat server gagal start. |
 | `RATE_LIMIT_ENABLED` | `true` | `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off` | Saklar utama rate limit. `false` mematikan semua limit per menit di bawah (limit konkurensi tetap jalan). |
 | `RATE_LIMIT_READ_PER_MINUTE` | `1200` | `0`-`1000000` | Batas baca per IP: GET/HEAD/OPTIONS/TRACE API selain list dan health. |
 | `RATE_LIMIT_LIST_PER_MINUTE` | `300` | `0`-`1000000` | Batas daftar per IP: hanya `GET /api/items` (paling mahal: scan + pagination). |
@@ -228,7 +229,7 @@ limit rate/konkurensi sah dan berarti menolak semua request kelas itu.
 | `TRUSTED_PROXY_IPS` | kosong | daftar IP persis dipisah koma (tanpa CIDR) | IP proxy yang boleh dipercaya header `X-Forwarded-For`-nya. Kosong = tidak percaya siapa pun (lihat Trust boundary). |
 | `TRUST_PROXY_HOPS` | `1` | `0`-`10` | Entri ke-berapa dari kanan rantai `X-Forwarded-For` yang dianggap IP client, hanya bila peer ada di `TRUSTED_PROXY_IPS`. `0` = abaikan XFF sama sekali. Default `1` tidak membuka apa pun selama `TRUSTED_PROXY_IPS` kosong. |
 | `LIMIT_MAX_BODY_BYTES` | `16384` (16 KiB) | `0`-`16777216` (16 MiB) | Ukuran body request maksimum. Lewat batas -> `413`. |
-| `LIMIT_REQUEST_TIMEOUT_SECS` | `10` | `0`-`3600` | Timeout satu request (semua path) dalam detik. Lewat batas -> `408`. |
+| `LIMIT_REQUEST_TIMEOUT_SECS` | `10` | `0`-`3600` | Timeout satu request (semua path) dalam detik. Lewat batas -> `504 GATEWAY_TIMEOUT`. |
 | `LIMIT_MAX_CONCURRENT` | `32` | `0`-`100000` | Request API bersamaan maksimum, global. Penuh -> `503` (tidak mengantre). Path non-API tidak dibatasi. |
 | `LIMIT_MAX_CONCURRENT_PER_IP` | `16` | `0`-`100000` | Request API bersamaan maksimum per IP. Penuh -> `503`. |
 | `LIMIT_MAX_CONCURRENT_LIST` | `8` | `0`-`100000` | Request `GET /api/items` bersamaan maksimum. Penuh -> `503`. |
@@ -238,7 +239,21 @@ limit rate/konkurensi sah dan berarti menolak semua request kelas itu.
 
 Response API yang terlimit membawa header `X-RateLimit-Limit`,
 `X-RateLimit-Remaining`, dan `X-RateLimit-Reset`; penolakan `429` juga
-membawa `Retry-After`.
+membawa `Retry-After`. Respons `413` body-limit juga membawa header
+`X-RateLimit-*` karena request-nya sudah mengonsumsi kuota tulis
+sebelum ditolak.
+
+CORS berlaku untuk semua path `/api/*`: preflight `OPTIONS` (dengan
+header `Origin` dan `Access-Control-Request-Method`) dijawab seragam
+untuk endpoint mana pun, termasuk yang tidak mendaftarkan `OPTIONS`
+sendiri, lengkap dengan header `Allow` dari registry (items tetap
+`GET, POST, OPTIONS` / `GET, PUT, PATCH, DELETE, HEAD, OPTIONS`).
+`OPTIONS` biasa tanpa header preflight tidak berubah: items `204` +
+`Allow`, endpoint lain `405` + `Allow`. Method yang diizinkan
+`GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE`; header request
+yang diizinkan `content-type` dan `x-request-id`; header respons yang
+diekspos ke JavaScript adalah `x-request-id`, `x-ratelimit-limit`,
+`x-ratelimit-remaining`, `x-ratelimit-reset`, dan `retry-after`.
 
 Contoh menjalankan dengan pengaturan sendiri:
 
@@ -303,6 +318,19 @@ endpoint API, jadi tidak muncul di `/api/endpoints`.
 | `GET` | `/api/facts/random` | Query: `lang` (`all`\|`id`\|`en`), `category`, `source` (`auto`\|`curated`\|`live`) | Ambil satu fakta unik acak. |
 | `GET` | `/api/facts/onthisday` | Query: `month` (1..=12), `day` (1..=31), `kind` (`events`\|`births`\|`deaths`\|`holidays`), `lang` (`en`\|`id`), `limit` (1..=25) | Peristiwa sejarah pada tanggal tertentu (default hari ini UTC). |
 | `GET` | `/api/facts/quotes` | Query: `q` (opsional), `lang`, `limit` (1..=20) | Cari atau ambil kutipan inspiratif/teknologi/sains. |
+
+Catatan bentuk respons `search`/`facts`/`downloader`: hasil list
+(`search/*` kecuali `dictionary`, `facts/search|onthisday|quotes`) selalu
+punya `data.items` + `data.total` kanonik dan `meta: {limit, returned, total}`;
+key lama (`results`/`crates`/`books`/`quotes`/`entries`/`total_count`/
+`total_hits`/`num_found`) tetap ada. Hasil fallback/terdegradasi (mis. TikTok
+oEmbed, probe HEAD->Range atau status non-2xx, wiki/live facts tak tersedia)
+ditandai `meta.degraded: true` (+ `meta.upstream_status` bila relevan) tanpa
+mengubah `data`. Error upstream tidak membocorkan preview body (hanya
+`details.upstream_status`); upstream `429` diteruskan sebagai `429` +
+`Retry-After`, non-2xx lain `502 UPSTREAM_ERROR`, dan total waktu satu
+operasi upstream (redirect + fallback) dibatasi budget 8,5 detik -> lewat
+budget `504 UPSTREAM_TIMEOUT`.
 | `GET` | `/api/tools/qr` | Query: `text` (wajib, maks 1000), `format` (`json`\|`svg`), `size` (128..=1024) | QR Code SVG + Data URI + ASCII (JSON) atau gambar SVG langsung. |
 | `POST` | `/api/tools/hash` | Body: `text` (wajib), `algorithm` (`all`\|`sha256`\|`sha384`\|`sha512`\|`hmac-sha256`), `secret` (wajib untuk HMAC) | Digest hex & base64. |
 | `POST` | `/api/tools/encode` | Body: `input` (wajib), `mode` (`base64-*`, `base64url-*`, `hex-*`, `url-*`, `jwt-decode`) | Encode/decode dan inspeksi JWT tanpa verifikasi tanda tangan. |
@@ -372,13 +400,18 @@ menangani satu bentuk saja.
     "tags": ["kopi", "minuman"],
     "created_at": 1765684800,
     "updated_at": 1765684800
-  }
+  },
+  "meta": { "request_id": "req-18f2a1b2c3d-4" }
 }
 ```
 
-`created_at`/`updated_at` adalah unix seconds. Semua response API juga
-membawa header `x-request-id`, `x-content-type-options: nosniff`, dan
-`cache-control: no-store`.
+`created_at`/`updated_at` adalah unix seconds. Semua response API
+membawa header `x-request-id` dan `x-content-type-options: nosniff`;
+envelope JSON (sukses maupun error) juga membawa nilai yang sama di
+`meta.request_id` untuk korelasi log. `meta` lain yang sudah ada
+(mis. `meta.pagination` di bawah) dipertahankan, `request_id` hanya
+ditambahkan di sebelahnya. Pengecualian body: `204` dan `HEAD` tidak
+punya body, jadi `request_id`-nya hanya di header.
 
 Untuk response daftar (list), `data` berisi array dan ada `meta` untuk info
 pagination:
@@ -403,15 +436,29 @@ pagination:
       "per_page": 20,
       "total": 1,
       "total_pages": 1
-    }
+    },
+    "request_id": "req-18f2a1b2c3d-5"
   }
 }
 ```
 
 Pengecualian: `DELETE` dan `OPTIONS` yang sukses membalas
 `204 No Content` tanpa body, jadi tidak ada envelope. `HEAD` juga tanpa
-body, sesuai aturan HTTP. Dashboard dan aset statis di root juga bukan
-envelope, itu file frontend biasa.
+body, sesuai aturan HTTP (`Content-Length`-nya sama dengan body GET
+yang setara, termasuk `meta.request_id`). Dashboard dan aset statis
+di root juga bukan envelope, itu file frontend biasa.
+
+`Cache-Control` per route (hanya sukses `GET` yang bisa publik;
+error 4xx/5xx selalu `no-store`):
+
+| Route | `Cache-Control` |
+| --- | --- |
+| `GET /api/endpoints` | `public, max-age=300` |
+| `GET /api` | `public, max-age=60` |
+| `GET /api/search/*`, `GET /api/facts/* selain random/quotes`, `GET /api/downloader/*` | `public, max-age=60` |
+| `GET /api/tools/qr?format=svg` | `public, max-age=86400` |
+| `GET /api/health`, `GET /api/tools/password`, items, tools lain | `no-store` |
+| Semua mutasi (POST/PUT/PATCH/DELETE), HEAD/OPTIONS/TRACE, error | `no-store` |
 
 ### Error
 
@@ -422,7 +469,8 @@ envelope, itu file frontend biasa.
     "code": "NOT_FOUND",
     "message": "item 1 not found",
     "details": { "id": 1 }
-  }
+  },
+  "meta": { "request_id": "req-18f2a1b2c3d-6" }
 }
 ```
 
@@ -430,6 +478,8 @@ envelope, itu file frontend biasa.
   pada teks `message`.
 - `message`: penjelasan singkat yang enak dibaca manusia.
 - `details` (opsional) berisi konteks terstruktur.
+- `meta.request_id` sama dengan header `x-request-id`, tempatnya sama
+  seperti envelope sukses (level atas, sejajar `error`).
 
 Error validasi menyertakan daftar per field di `details.errors`, tiap
 entri berbentuk `{field, code, message}` supaya client bisa menandai field
@@ -454,7 +504,10 @@ yang salah tanpa menebak dari teks:
 `field` adalah nama field yang bermasalah, `code` kode stabil per jenis
 pelanggaran (misalnya wajib diisi, kepanjangan, di luar range, tipe salah,
 field tak dikenal), dan `message` penjelasan manusianya. Satu request bisa
-mengembalikan beberapa entri sekaligus.
+mengembalikan beberapa entri sekaligus. Khusus query, error key tak
+dikenal/duplikat dan error nilai dilaporkan sekaligus dalam satu
+`400`: `GET /api/items?page=0&per_page=9999&foo=1` mengembalikan
+error untuk `page`, `per_page`, dan `foo` sekaligus.
 
 ### Peta status HTTP
 
@@ -466,7 +519,7 @@ mengembalikan beberapa entri sekaligus.
 | `400` | Request tidak bisa diparse: JSON rusak, query/path param tak terparse (`page=abc`, `id=0`), filter katalog tak dikenal. |
 | `404` | Route atau item tidak ada. |
 | `405` | Method salah untuk path yang ada, plus header `Allow`. |
-| `408` | Request melewati `LIMIT_REQUEST_TIMEOUT_SECS`. |
+| `504` | Request melewati `LIMIT_REQUEST_TIMEOUT_SECS` (`GATEWAY_TIMEOUT`; server gagal menyelesaikan tepat waktu, bukan 408 yang berarti client terlalu lama mengirim). |
 | `413` | Body melewati `LIMIT_MAX_BODY_BYTES`. |
 | `415` | Content-Type bukan JSON untuk endpoint berbody. |
 | `422` | JSON/query valid secara sintaks tapi isinya ditolak validasi; lihat `details.errors`. |
@@ -476,8 +529,8 @@ mengembalikan beberapa entri sekaligus.
 | `507` | Store item penuh (`LIMIT_MAX_ITEMS` tercapai). |
 
 Batas pengaman ringkasnya: `429` untuk terlalu sering, `413` untuk body
-kegedean, `503` untuk terlalu banyak request bersamaan, `408` untuk
-request kelamaan. Semuanya bisa diatur lewat environment di tabel
+kegedean, `503` untuk terlalu banyak request bersamaan, `504` untuk
+request yang melewati timeout server. Semuanya bisa diatur lewat environment di tabel
 konfigurasi.
 
 ## Contoh curl
@@ -523,6 +576,12 @@ curl -I http://127.0.0.1:3000/api/items/1
 # OPTIONS: lihat header Allow
 curl -i -X OPTIONS http://127.0.0.1:3000/api/items
 curl -i -X OPTIONS http://127.0.0.1:3000/api/items/1
+
+# Preflight CORS (seragam untuk semua /api/*, termasuk non-items)
+curl -i -X OPTIONS http://127.0.0.1:3000/api/search/wikipedia \
+  -H "Origin: https://example.com" \
+  -H "Access-Control-Request-Method: GET" \
+  -H "Access-Control-Request-Headers: content-type, x-request-id"
 
 # TRACE diagnostik (tanpa echo header)
 curl -X TRACE http://127.0.0.1:3000/api/system/trace
@@ -598,8 +657,28 @@ menampilkannya ke siapa pun yang membuka root.
   (baca/list/tulis per IP plus global), limit konkurensi (global, per IP,
   khusus list), batas body, timeout, kapasitas store, dan batas IP yang
   dilacak, semuanya dari environment dengan default aman untuk demo.
-  Pelanggaran dibalas jujur: `429`, `503`, `413`, `408`, `507`. Ini
+  Pelanggaran dibalas jujur: `429`, `503`, `413`, `504`, `507`. Ini
   pengaman demo, bukan pengganti auth untuk produksi.
+- **CORS, cache, dan `request_id` di core, bukan per handler.** Satu
+  middleware CORS (`tower-http`) untuk semua `/api/*` dengan origin
+  dari `CORS_ALLOWED_ORIGINS` (default `*` tanpa credentials, spesifik
+  exact-match, rusak = gagal start); preflight seragam termasuk
+  endpoint non-items, `OPTIONS` biasa tetap milik handler/loader.
+  `Cache-Control` diputuskan per route di middleware yang sama dengan
+  header keamanan: katalog/info/search/facts/downloader/QR-SVG publik
+  terbatas, health/password/items/mutasi/error `no-store`.
+  `meta.request_id` disuntikkan middleware terluar ke envelope sukses
+  dan error (menggabungi `meta` yang ada), jadi handler tidak perlu
+  tahu id request. Konsekuensi yang disadari: respons publik yang
+  ter-cache membawa `meta.request_id` request pertama yang mengisi
+  cache; header `x-request-id` per request tetap yang otoritatif
+  untuk korelasi.
+- **Error query teragregasi lintas guard dan extractor.** Query guard
+  tidak lagi menolak `GET` berkey tak dikenal/duplikat sebelum
+  extractor sempat memvalidasi nilai; error guard dititipkan dan
+  digabungkan extractor `ValidatedQuery` dalam satu `400` (tanpa
+  dobel untuk masalah yang sama). Method mutasi tetap ditolak guard
+  sebelum handler jalan.
 - **Tidak percaya `X-Forwarded-For` secara default.** IP client untuk
   limiter adalah IP koneksi langsung, kecuali proxy-nya terdaftar di
   `TRUSTED_PROXY_IPS` dan `TRUST_PROXY_HOPS` diisi. Detailnya di bagian
@@ -650,14 +729,17 @@ cargo build --release
 Test mencakup semua method di resource items, katalog `/api/endpoints`
 (termasuk metadata parameter persis per endpoint dan filter
 method/plugin/category/search), penolakan duplikat/template konflik di
-registry, bentuk error yang konsisten (400/404/405/408/413/415/422/429/
-503), validasi `errors[{field,code,message}]`, TRACE yang tidak
+registry, bentuk error yang konsisten (400/404/405/413/415/422/429/504/
+503), validasi `errors[{field,code,message}]` termasuk agregasi
+query guard+extractor, CORS preflight/exact-origin, `meta.request_id`
+di body sukses/error, `Cache-Control` per route, TRACE yang tidak
 meng-echo header, serta plugin all-in-one (`tools`, `facts`, `search`,
 `downloader`) dengan upstream tiruan offline dan proteksi SSRF.
 
-Jumlah test final: **131 lulus, 0 gagal** (`cargo test`: lib 71,
-all_in_one 4, api 29, frontend 8, limits 11, registry 8, plus 1 doc-test
-ignored). Ukuran bundle frontend terukur: sekitar 58 kB gzip total
+Jumlah test final: **144 lulus, 0 gagal** (`cargo test`: lib 77,
+all_in_one 4, api 35, frontend 8, limits 12, registry 8, plus 1 doc-test
+ignored; suite frontend dan satu test limits butuh `frontend/dist`
+hasil build). Ukuran bundle frontend terukur: sekitar 58 kB gzip total
 (rincian di bagian Kenapa Svelte 5 + Vite).
 
 ## Deploy (dekstop, ringkas)

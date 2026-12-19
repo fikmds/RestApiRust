@@ -19,11 +19,11 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderMap, HeaderValue, LOCATION, RANGE, USER_AGENT};
+use reqwest::header::{HeaderMap, HeaderValue, LOCATION, RANGE, RETRY_AFTER, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -34,6 +34,49 @@ use crate::modules::error::ApiError;
 use crate::modules::validation::FieldError;
 
 pub const DEFAULT_UPSTREAM_TIMEOUT_MS: u64 = 7_500;
+/// Budget total satu operasi upstream (redirect + fallback sekuensial),
+/// di bawah timeout request global 10 detik.
+pub const UPSTREAM_BUDGET_MS: u64 = 8_500;
+/// Sisa budget minimum agar fallback sekuensial layak dimulai.
+pub const MIN_FALLBACK_BUDGET: Duration = Duration::from_millis(750);
+
+/// Deadline bersama untuk rangkaian panggilan upstream satu operasi.
+#[derive(Debug, Clone, Copy)]
+pub struct UpstreamDeadline {
+    deadline: Instant,
+}
+
+impl UpstreamDeadline {
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+    pub fn has_at_least(&self, need: Duration) -> bool {
+        self.remaining() >= need
+    }
+}
+
+async fn within<T>(
+    deadline: UpstreamDeadline,
+    fut: impl Future<Output = Result<T, UpstreamError>>,
+) -> Result<T, UpstreamError> {
+    let remaining = deadline.remaining();
+    if remaining.is_zero() {
+        return Err(UpstreamError::Timeout);
+    }
+    tokio::time::timeout(remaining, fut)
+        .await
+        .map_err(|_| UpstreamError::Timeout)?
+}
+
+/// Nilai `Retry-After` upstream (detik atau HTTP-date), diteruskan apa adanya.
+pub fn retry_after_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.len() <= 128)
+        .map(str::to_string)
+}
 pub const DEFAULT_MAX_FETCH_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const DEFAULT_USER_AGENT: &str = "RestApiRust-AllInOne/0.1 (+https://github.com/restapirust)";
@@ -97,7 +140,11 @@ pub enum UpstreamError {
     #[error("upstream request timed out")]
     Timeout,
     #[error("upstream returned status {status}")]
-    HttpStatus { status: u16, body_preview: String },
+    HttpStatus {
+        status: u16,
+        body_preview: String,
+        retry_after: Option<String>,
+    },
     #[error("upstream response exceeds maximum size of {max_bytes} bytes")]
     TooLarge { max_bytes: usize },
     #[error("upstream request failed: {0}")]
@@ -107,6 +154,13 @@ pub enum UpstreamError {
 }
 
 impl UpstreamError {
+    pub fn upstream_status(&self) -> Option<u16> {
+        match self {
+            UpstreamError::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
     pub fn into_api_error(self) -> ApiError {
         match self {
             UpstreamError::InvalidUrl(msg) => ApiError::validation_fields_with(
@@ -129,15 +183,30 @@ impl UpstreamError {
             UpstreamError::HttpStatus {
                 status,
                 body_preview,
-            } => ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "UPSTREAM_ERROR",
-                format!("upstream service returned HTTP {status}"),
-            )
-            .with_details(json!({
-                "upstream_status": status,
-                "preview": body_preview,
-            })),
+                retry_after,
+            } => {
+                // Preview body hanya untuk log server, tidak ke client.
+                tracing::warn!(upstream_status = status, preview = %body_preview, "upstream HTTP error");
+                let (client_status, message) = if status == 429 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "upstream service rate limit exceeded, retry later".to_string(),
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream service returned HTTP {status}"),
+                    )
+                };
+                let mut err = ApiError::new(client_status, "UPSTREAM_ERROR", message)
+                    .with_details(json!({ "upstream_status": status }));
+                if status == 429 {
+                    if let Some(value) = retry_after {
+                        err = err.with_header(axum::http::header::RETRY_AFTER, value);
+                    }
+                }
+                err
+            }
             UpstreamError::TooLarge { max_bytes } => ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "UPSTREAM_TOO_LARGE",
@@ -186,6 +255,10 @@ pub struct ProbedResponse {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub redirects: Vec<String>,
+    /// `true` bila HEAD ditolak (405/501) dan GET Range dipakai.
+    pub used_fallback: bool,
+    /// Status HEAD yang memicu fallback, bila ada.
+    pub fallback_status: Option<u16>,
 }
 
 /// Klien HTTP bersama dengan proteksi SSRF dan DNS pinning.
@@ -227,6 +300,14 @@ impl UpstreamClient {
         &self.config
     }
 
+    /// Deadline operasi baru: min(8,5 dtk, timeout per-request + 1 dtk).
+    pub fn deadline(&self) -> UpstreamDeadline {
+        let budget_ms = UPSTREAM_BUDGET_MS.min(self.config.timeout_ms.saturating_add(1_000));
+        UpstreamDeadline {
+            deadline: Instant::now() + Duration::from_millis(budget_ms.max(1)),
+        }
+    }
+
     /// Validasi dan parse URL publik sebelum mengirim request.
     pub fn validate_url(&self, raw: &str) -> Result<Url, UpstreamError> {
         validate_target_url(raw, self.config.allow_private_urls)
@@ -234,7 +315,15 @@ impl UpstreamClient {
 
     /// Ambil JSON dari endpoint upstream terpercaya (juga dicek SSRF oleh resolver).
     pub async fn get_json(&self, url: &str) -> Result<Value, UpstreamError> {
-        let fetched = self.fetch_bytes(url, None).await?;
+        self.get_json_deadline(url, self.deadline()).await
+    }
+
+    pub async fn get_json_deadline(
+        &self,
+        url: &str,
+        deadline: UpstreamDeadline,
+    ) -> Result<Value, UpstreamError> {
+        let fetched = self.fetch_bytes_deadline(url, None, deadline).await?;
         if !(200..300).contains(&fetched.status) {
             let preview = String::from_utf8_lossy(&fetched.body)
                 .chars()
@@ -243,6 +332,7 @@ impl UpstreamClient {
             return Err(UpstreamError::HttpStatus {
                 status: fetched.status,
                 body_preview: preview,
+                retry_after: retry_after_header(&fetched.headers),
             });
         }
         serde_json::from_slice(&fetched.body)
@@ -254,6 +344,16 @@ impl UpstreamClient {
         &self,
         raw_url: &str,
         extra_accept: Option<&str>,
+    ) -> Result<FetchedResponse, UpstreamError> {
+        self.fetch_bytes_deadline(raw_url, extra_accept, self.deadline())
+            .await
+    }
+
+    pub async fn fetch_bytes_deadline(
+        &self,
+        raw_url: &str,
+        extra_accept: Option<&str>,
+        deadline: UpstreamDeadline,
     ) -> Result<FetchedResponse, UpstreamError> {
         let mut current = self.validate_url(raw_url)?;
         let mut redirects = Vec::new();
@@ -269,7 +369,10 @@ impl UpstreamClient {
                 }
             }
 
-            let mut resp = req.send().await.map_err(map_reqwest_error)?;
+            let mut resp = within(deadline, async {
+                req.send().await.map_err(map_reqwest_error)
+            })
+            .await?;
             let status = resp.status();
 
             if status.is_redirection() {
@@ -277,6 +380,7 @@ impl UpstreamClient {
                     return Err(UpstreamError::HttpStatus {
                         status: status.as_u16(),
                         body_preview: "redirect without location header".to_string(),
+                        retry_after: retry_after_header(resp.headers()),
                     });
                 };
                 if redirects.len() >= MAX_REDIRECTS {
@@ -301,7 +405,11 @@ impl UpstreamClient {
             }
 
             let mut buf = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_error)? {
+            while let Some(chunk) = within(deadline, async {
+                resp.chunk().await.map_err(map_reqwest_error)
+            })
+            .await?
+            {
                 if buf.len() + chunk.len() > self.config.max_response_bytes {
                     return Err(UpstreamError::TooLarge {
                         max_bytes: self.config.max_response_bytes,
@@ -324,31 +432,46 @@ impl UpstreamClient {
 
     /// Inspeksi header/ukuran/filename URL via HEAD (fallback GET Range 0-0 bila 405/501).
     pub async fn probe_url(&self, raw_url: &str) -> Result<ProbedResponse, UpstreamError> {
+        self.probe_url_deadline(raw_url, self.deadline()).await
+    }
+
+    pub async fn probe_url_deadline(
+        &self,
+        raw_url: &str,
+        deadline: UpstreamDeadline,
+    ) -> Result<ProbedResponse, UpstreamError> {
         let initial = self.validate_url(raw_url)?;
         let initial_str = initial.to_string();
         let mut current = initial;
         let mut redirects = Vec::new();
+        let mut fallback_status: Option<u16> = None;
 
         for _hop in 0..=MAX_REDIRECTS {
-            let mut resp = self
+            let head_req = self
                 .client
                 .head(current.clone())
-                .header(USER_AGENT, DEFAULT_USER_AGENT)
-                .send()
-                .await
-                .map_err(map_reqwest_error)?;
+                .header(USER_AGENT, DEFAULT_USER_AGENT);
+            let mut resp = within(deadline, async {
+                head_req.send().await.map_err(map_reqwest_error)
+            })
+            .await?;
 
             if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED
                 || resp.status() == reqwest::StatusCode::NOT_IMPLEMENTED
             {
-                resp = self
+                fallback_status = Some(resp.status().as_u16());
+                if !deadline.has_at_least(MIN_FALLBACK_BUDGET) {
+                    return Err(UpstreamError::Timeout);
+                }
+                let range_req = self
                     .client
                     .get(current.clone())
                     .header(USER_AGENT, DEFAULT_USER_AGENT)
-                    .header(RANGE, "bytes=0-0")
-                    .send()
-                    .await
-                    .map_err(map_reqwest_error)?;
+                    .header(RANGE, "bytes=0-0");
+                resp = within(deadline, async {
+                    range_req.send().await.map_err(map_reqwest_error)
+                })
+                .await?;
             }
 
             let status = resp.status();
@@ -387,6 +510,8 @@ impl UpstreamClient {
                 etag,
                 last_modified,
                 redirects,
+                used_fallback: fallback_status.is_some(),
+                fallback_status,
             });
         }
 

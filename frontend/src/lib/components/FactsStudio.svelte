@@ -22,8 +22,11 @@
   let mode = $state<Mode>('search');
   let loading = $state(false);
   let error = $state('');
+  let fieldErrors = $state<Record<string, string>>({});
   let lastUrl = $state('');
   let lastResponse = $state<ApiResponse | null>(null);
+  let controller: AbortController | null = null;
+  let requestSeq = 0;
 
   // Pencarian fakta
   let searchQuery = $state('');
@@ -55,6 +58,10 @@
   let otdRes = $state<OnThisDayResult | null>(null);
   let quotesRes = $state<QuotesResult | null>(null);
 
+  let hasResult = $derived(
+    Boolean(searchRes || randomRes || otdRes || quotesRes),
+  );
+
   const MODES: Record<Mode, { label: string; hint: string; examples: string[] }> = {
     search: {
       label: 'Cari Fakta',
@@ -80,9 +87,41 @@
 
   const CATEGORIES = ['', 'sains', 'sejarah', 'teknologi', 'alam', 'budaya', 'unik'];
 
+  function clearFieldError(key: string) {
+    if (!fieldErrors[key]) return;
+    const next = { ...fieldErrors };
+    delete next[key];
+    fieldErrors = next;
+  }
+
+  function focusField(id: string) {
+    const el = document.getElementById(id);
+    if (el instanceof HTMLElement) {
+      el.focus();
+      if (el instanceof HTMLInputElement) el.select();
+    }
+  }
+
+  function cancel() {
+    controller?.abort();
+  }
+
+  function hideImage(event: Event) {
+    const img = event.currentTarget as HTMLImageElement | null;
+    if (img) img.hidden = true;
+  }
+  function showImage(event: Event) {
+    (event.currentTarget as HTMLImageElement).hidden = false;
+  }
+
   function switchMode(next: Mode) {
+    if (loading) return;
+    requestSeq += 1;
+    controller?.abort();
+    controller = null;
     mode = next;
     error = '';
+    fieldErrors = {};
     lastResponse = null;
     searchRes = null;
     randomRes = null;
@@ -91,6 +130,7 @@
   }
 
   function tryExample(sample: string) {
+    if (loading) return;
     if (mode === 'quotes') {
       quoteQuery = sample;
     } else {
@@ -102,29 +142,67 @@
   async function run(event?: SubmitEvent) {
     event?.preventDefault();
     error = '';
-    responseErrorReset();
+    const errors: Record<string, string> = {};
+    if (mode === 'search') {
+      if (!searchQuery.trim()) {
+        errors.q = 'Masukkan kata kunci fakta terlebih dahulu.';
+      }
+    } else if (mode === 'onthisday') {
+      const month = Number(otdMonth);
+      const day = Number(otdDay);
+      const limit = Number(otdLimit);
+      if (!Number.isInteger(month) || month < 1 || month > 12) {
+        errors.month = 'Bulan harus 1 sampai 12.';
+      }
+      if (!Number.isInteger(day) || day < 1 || day > 31) {
+        errors.day = 'Tanggal harus 1 sampai 31.';
+      }
+      if (!Number.isInteger(limit) || limit < 1 || limit > 25) {
+        errors.limit = 'Limit harus 1 sampai 25.';
+      }
+    } else if (mode === 'quotes') {
+      const limit = Number(quoteLimit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 20) {
+        errors.limit = 'Jumlah harus 1 sampai 20.';
+      }
+    }
+    fieldErrors = errors;
+    if (Object.keys(errors).length > 0) {
+      const ids: Record<string, string> = {
+        q: 'facts-q',
+        month: 'facts-month',
+        day: 'facts-day',
+        limit: mode === 'quotes' ? 'facts-quote-limit' : 'facts-otd-limit',
+      };
+      const first = Object.keys(errors)[0];
+      if (first && ids[first]) focusField(ids[first]);
+      return;
+    }
+
+    const requestMode = mode;
+    const seq = ++requestSeq;
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
+    error = '';
 
     const params = new URLSearchParams();
     let endpoint = '';
 
-    if (mode === 'search') {
+    if (requestMode === 'search') {
       const q = searchQuery.trim();
-      if (!q) {
-        error = 'Masukkan kata kunci fakta terlebih dahulu.';
-        return;
-      }
       params.set('q', q);
       params.set('lang', searchLang);
       if (searchCategory) params.set('category', searchCategory);
       params.set('include_wiki', String(includeWiki));
       params.set('limit', String(searchLimit));
       endpoint = `/api/facts/search?${params.toString()}`;
-    } else if (mode === 'random') {
+    } else if (requestMode === 'random') {
       params.set('lang', randomLang);
       if (randomCategory) params.set('category', randomCategory);
       params.set('source', randomSource);
       endpoint = `/api/facts/random?${params.toString()}`;
-    } else if (mode === 'onthisday') {
+    } else if (requestMode === 'onthisday') {
       params.set('month', String(otdMonth));
       params.set('day', String(otdDay));
       params.set('kind', otdKind);
@@ -142,7 +220,11 @@
     loading = true;
     lastUrl = endpoint;
     try {
-      const res = await apiFetch(endpoint, { timeoutMs: 12_000 });
+      const res = await apiFetch(endpoint, {
+        timeoutMs: 12_000,
+        signal: current.signal,
+      });
+      if (seq !== requestSeq) return;
       lastResponse = res;
       if (!isSuccessStatus(res.status)) {
         error = errorMessage(res);
@@ -150,29 +232,27 @@
       }
       const json = parseJson(res.bodyText) as Envelope<unknown> | null;
       const data = json?.data;
-      if (mode === 'search') searchRes = data as FactsSearchResult;
-      else if (mode === 'random') randomRes = data as RandomFactResult;
-      else if (mode === 'onthisday') otdRes = data as OnThisDayResult;
+      if (requestMode === 'search') searchRes = data as FactsSearchResult;
+      else if (requestMode === 'random') randomRes = data as RandomFactResult;
+      else if (requestMode === 'onthisday') otdRes = data as OnThisDayResult;
       else quotesRes = data as QuotesResult;
     } catch (err) {
+      if (seq !== requestSeq) return;
+      if (err instanceof NetworkError && err.kind === 'canceled') return;
       error = err instanceof NetworkError ? err.message : 'Gagal mengambil data fakta.';
     } finally {
-      loading = false;
+      if (seq === requestSeq) {
+        loading = false;
+        controller = null;
+      }
     }
-  }
-
-  function responseErrorReset() {
-    if (mode === 'search') searchRes = null;
-    else if (mode === 'random') randomRes = null;
-    else if (mode === 'onthisday') otdRes = null;
-    else quotesRes = null;
   }
 </script>
 
-<div class="studio-card">
+<div class="studio-card" aria-busy={loading} aria-labelledby="facts-title">
   <div class="studio-head">
     <div>
-      <h3>Facts & Knowledge Explorer</h3>
+      <h2 id="facts-title">Jelajahi fakta dan pengetahuan</h2>
       <p class="hint">
         Jelajahi fakta unik terkurasi, ringkasan Wikipedia, peristiwa sejarah hari ini, dan
         kumpulan kutipan dalam satu tempat.
@@ -180,14 +260,14 @@
     </div>
   </div>
 
-  <div class="pill-tabs" role="tablist" aria-label="Mode fakta">
+  <div class="pill-tabs" role="group" aria-label="Mode fakta">
     {#each Object.entries(MODES) as [id, meta] (id)}
       <button
         type="button"
-        role="tab"
-        aria-selected={mode === id}
+        aria-pressed={mode === id}
         class="pill-tab"
         class:active={mode === id}
+        disabled={loading}
         onclick={() => switchMode(id as Mode)}
       >
         {meta.label}
@@ -197,7 +277,7 @@
 
   <p class="hint">{MODES[mode].hint}</p>
 
-  <form class="facts-form" onsubmit={run}>
+  <form class="facts-form" novalidate onsubmit={run}>
     {#if mode === 'search'}
       <div class="field main-field">
         <label for="facts-q">Topik / Kata Kunci</label>
@@ -208,7 +288,14 @@
           bind:value={searchQuery}
           placeholder="Misal: kopi, antariksa, sejarah indonesia"
           autocomplete="off"
+          enterkeyhint="search"
+          aria-invalid={fieldErrors.q ? 'true' : undefined}
+          aria-describedby={fieldErrors.q ? 'facts-q-error' : undefined}
+          oninput={() => clearFieldError('q')}
         />
+        {#if fieldErrors.q}
+          <p class="error-text" id="facts-q-error">{fieldErrors.q}</p>
+        {/if}
       </div>
       <div class="field opt-field">
         <label for="facts-lang">Bahasa</label>
@@ -267,11 +354,39 @@
     {:else if mode === 'onthisday'}
       <div class="field num-field">
         <label for="facts-month">Bulan (1-12)</label>
-        <input id="facts-month" class="input" type="number" min="1" max="12" bind:value={otdMonth} />
+        <input
+          id="facts-month"
+          class="input"
+          type="number"
+          min="1"
+          max="12"
+          bind:value={otdMonth}
+          enterkeyhint="next"
+          aria-invalid={fieldErrors.month ? 'true' : undefined}
+          aria-describedby={fieldErrors.month ? 'facts-month-error' : undefined}
+          oninput={() => clearFieldError('month')}
+        />
+        {#if fieldErrors.month}
+          <p class="error-text" id="facts-month-error">{fieldErrors.month}</p>
+        {/if}
       </div>
       <div class="field num-field">
         <label for="facts-day">Tanggal (1-31)</label>
-        <input id="facts-day" class="input" type="number" min="1" max="31" bind:value={otdDay} />
+        <input
+          id="facts-day"
+          class="input"
+          type="number"
+          min="1"
+          max="31"
+          bind:value={otdDay}
+          enterkeyhint="next"
+          aria-invalid={fieldErrors.day ? 'true' : undefined}
+          aria-describedby={fieldErrors.day ? 'facts-day-error' : undefined}
+          oninput={() => clearFieldError('day')}
+        />
+        {#if fieldErrors.day}
+          <p class="error-text" id="facts-day-error">{fieldErrors.day}</p>
+        {/if}
       </div>
       <div class="field opt-field">
         <label for="facts-kind">Jenis</label>
@@ -291,7 +406,21 @@
       </div>
       <div class="field num-field">
         <label for="facts-otd-limit">Limit</label>
-        <input id="facts-otd-limit" class="input" type="number" min="1" max="25" bind:value={otdLimit} />
+        <input
+          id="facts-otd-limit"
+          class="input"
+          type="number"
+          min="1"
+          max="25"
+          bind:value={otdLimit}
+          enterkeyhint="done"
+          aria-invalid={fieldErrors.limit ? 'true' : undefined}
+          aria-describedby={fieldErrors.limit ? 'facts-otd-limit-error' : undefined}
+          oninput={() => clearFieldError('limit')}
+        />
+        {#if fieldErrors.limit}
+          <p class="error-text" id="facts-otd-limit-error">{fieldErrors.limit}</p>
+        {/if}
       </div>
     {:else}
       <div class="field main-field">
@@ -303,6 +432,7 @@
           bind:value={quoteQuery}
           placeholder="Misal: code, sains, kehidupan"
           autocomplete="off"
+          enterkeyhint="search"
         />
       </div>
       <div class="field opt-field">
@@ -315,11 +445,25 @@
       </div>
       <div class="field num-field">
         <label for="facts-quote-limit">Jumlah</label>
-        <input id="facts-quote-limit" class="input" type="number" min="1" max="20" bind:value={quoteLimit} />
+        <input
+          id="facts-quote-limit"
+          class="input"
+          type="number"
+          min="1"
+          max="20"
+          bind:value={quoteLimit}
+          enterkeyhint="done"
+          aria-invalid={fieldErrors.limit ? 'true' : undefined}
+          aria-describedby={fieldErrors.limit ? 'facts-quote-limit-error' : undefined}
+          oninput={() => clearFieldError('limit')}
+        />
+        {#if fieldErrors.limit}
+          <p class="error-text" id="facts-quote-limit-error">{fieldErrors.limit}</p>
+        {/if}
       </div>
     {/if}
 
-    <div class="submit-field">
+    <div class="submit-field form-actions">
       <button type="submit" class="btn btn-primary" disabled={loading}>
         {loading
           ? 'Memuat...'
@@ -331,6 +475,12 @@
                 ? 'Cari Kutipan'
                 : 'Cari Fakta'}
       </button>
+      {#if loading}
+        <button type="button" class="btn btn-small" onclick={cancel}>Batal</button>
+        {#if hasResult}
+          <span class="updating" role="status">Memperbarui…</span>
+        {/if}
+      {/if}
     </div>
   </form>
 
@@ -338,7 +488,12 @@
     <div class="quick-chips">
       <span class="hint">Contoh:</span>
       {#each MODES[mode].examples as ex (ex)}
-        <button type="button" class="quick-chip" onclick={() => tryExample(ex)}>
+        <button
+          type="button"
+          class="quick-chip"
+          disabled={loading}
+          onclick={() => tryExample(ex)}
+        >
           {ex}
         </button>
       {/each}
@@ -346,12 +501,17 @@
   {/if}
 
   {#if error}
-    <div class="notice notice-error" role="alert">{error}</div>
+    <div class="notice notice-error" role="alert">
+      <p>{error}</p>
+      <button type="button" class="btn btn-small retry" onclick={() => void run()}>
+        Coba lagi
+      </button>
+    </div>
   {/if}
 
   {#if searchRes}
     <div class="summary-row">
-      <span class="tag">Kueri: "{searchRes.query}"</span>
+      <span class="tag">Kata kunci: "{searchRes.query}"</span>
       <span class="tag">{searchRes.total_local} fakta lokal</span>
       <span class="tag">{searchRes.total_wiki} ringkasan wiki ({searchRes.wiki_status})</span>
       {#if searchRes.category}
@@ -390,7 +550,14 @@
           <article class="subcard result-card">
             <div class="wiki-head">
               {#if wiki.thumbnail}
-                <img class="wiki-thumb" src={wiki.thumbnail} alt={wiki.title} loading="lazy" />
+                <img
+                  class="wiki-thumb"
+                  src={wiki.thumbnail}
+                  alt={`Gambar artikel ${wiki.title}`}
+                  loading="lazy"
+                  referrerpolicy="no-referrer"
+                  onerror={hideImage} onload={showImage}
+                />
               {/if}
               <div>
                 <h4>{wiki.title}</h4>
@@ -414,6 +581,9 @@
     {#if searchRes.local_facts.length === 0 && searchRes.wiki_facts.length === 0}
       <div class="notice">
         <p>Tidak ada fakta yang cocok. Coba kata kunci atau kategori lain.</p>
+        <button type="button" class="btn btn-small retry" onclick={() => focusField('facts-q')}>
+          Ubah kata kunci
+        </button>
       </div>
     {/if}
   {/if}
@@ -445,55 +615,73 @@
       {formatCompactNumber(otdRes.total)} entri untuk tanggal
       {otdRes.day}/{otdRes.month} ({otdRes.kind}, {otdRes.lang}).
     </p>
-    <div class="otd-list">
-      {#each otdRes.entries as entry, idx (`${entry.year ?? 'x'}:${idx}`)}
-        <article class="subcard result-card">
-          <div class="badges-row">
-            {#if entry.year !== null}
-              <span class="cat-badge cat-facts">{entry.year}</span>
-            {/if}
-            <span class="tag">{otdRes.kind}</span>
-          </div>
-          <p class="fact-text">{entry.text}</p>
-          {#if entry.pages.length > 0}
+    {#if otdRes.entries.length === 0}
+      <div class="notice">
+        <p>Tidak ada peristiwa untuk tanggal ini.</p>
+        <button type="button" class="btn btn-small retry" onclick={() => focusField('facts-month')}>
+          Coba tanggal lain
+        </button>
+      </div>
+    {:else}
+      <div class="otd-list">
+        {#each otdRes.entries as entry, idx (`${entry.year ?? 'x'}:${idx}`)}
+          <article class="subcard result-card">
             <div class="badges-row">
-              {#each entry.pages as page (page.url ?? page.title)}
-                {#if page.url}
-                  <a
-                    class="btn btn-small"
-                    href={page.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {page.title}
-                  </a>
-                {:else}
-                  <span class="tag">{page.title}</span>
-                {/if}
-              {/each}
+              {#if entry.year !== null}
+                <span class="cat-badge cat-facts">{entry.year}</span>
+              {/if}
+              <span class="tag">{otdRes.kind}</span>
             </div>
-          {/if}
-        </article>
-      {/each}
-    </div>
+            <p class="fact-text">{entry.text}</p>
+            {#if entry.pages.length > 0}
+              <div class="badges-row">
+                {#each entry.pages as page (page.url ?? page.title)}
+                  {#if page.url}
+                    <a
+                      class="btn btn-small"
+                      href={page.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      {page.title}
+                    </a>
+                  {:else}
+                    <span class="tag">{page.title}</span>
+                  {/if}
+                {/each}
+              </div>
+            {/if}
+          </article>
+        {/each}
+      </div>
+    {/if}
   {/if}
 
   {#if quotesRes}
     <p class="hint">
       {quotesRes.total} kutipan ditemukan{quotesRes.query ? ` untuk "${quotesRes.query}"` : ''}.
     </p>
-    <div class="cards-grid">
-      {#each quotesRes.quotes as quote, idx (quote.text + idx)}
-        <article class="subcard result-card quote-card">
-          <blockquote class="quote-text">"{quote.text}"</blockquote>
-          <p class="quote-author">— {quote.author}</p>
-          <div class="badges-row">
-            <span class="cat-badge cat-facts">{quote.category}</span>
-            <span class="tag">{quote.lang.toUpperCase()}</span>
-          </div>
-        </article>
-      {/each}
-    </div>
+    {#if quotesRes.quotes.length === 0}
+      <div class="notice">
+        <p>Tidak ada kutipan yang cocok.</p>
+        <button type="button" class="btn btn-small retry" onclick={() => focusField('facts-quote-q')}>
+          Ubah kata kunci
+        </button>
+      </div>
+    {:else}
+      <div class="cards-grid">
+        {#each quotesRes.quotes as quote, idx (quote.text + idx)}
+          <article class="subcard result-card quote-card">
+            <blockquote class="quote-text">"{quote.text}"</blockquote>
+            <p class="quote-author">— {quote.author}</p>
+            <div class="badges-row">
+              <span class="cat-badge cat-facts">{quote.category}</span>
+              <span class="tag">{quote.lang.toUpperCase()}</span>
+            </div>
+          </article>
+        {/each}
+      </div>
+    {/if}
   {/if}
 
   {#if lastResponse}
@@ -502,16 +690,6 @@
 </div>
 
 <style>
-  .studio-card {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .studio-head h3 {
-    font-size: 1.2rem;
-  }
-
   .facts-form {
     display: flex;
     flex-wrap: wrap;
@@ -559,23 +737,6 @@
     margin-top: 4px;
   }
 
-  .cards-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
-    gap: 14px;
-  }
-
-  .result-card {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .result-card h4 {
-    font-size: 1rem;
-    overflow-wrap: anywhere;
-  }
-
   .snippet,
   .fact-text {
     font-size: 0.92rem;
@@ -597,6 +758,7 @@
   .wiki-thumb {
     width: 64px;
     height: 64px;
+    aspect-ratio: 1 / 1;
     border-radius: 8px;
     object-fit: cover;
     flex: none;

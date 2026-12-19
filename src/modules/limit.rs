@@ -708,7 +708,8 @@ pub async fn concurrency_limit(
 }
 
 /// Middleware timeout per request (semua path). Melewati batas ->
-/// 408 `REQUEST_TIMEOUT` envelope.
+/// 504 `GATEWAY_TIMEOUT` envelope (server/gateway gagal menyelesaikan
+/// request tepat waktu; 408 berarti client terlalu lama mengirim).
 pub async fn request_timeout(
     State(state): State<Arc<LimitState>>,
     request: Request,
@@ -716,7 +717,7 @@ pub async fn request_timeout(
 ) -> Response {
     match tokio::time::timeout(state.config.timeout_duration(), next.run(request)).await {
         Ok(response) => response,
-        Err(_elapsed) => ApiError::request_timeout().into_response(),
+        Err(_elapsed) => ApiError::gateway_timeout().into_response(),
     }
 }
 
@@ -890,6 +891,39 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(client_ip_key(&request, &config), IpKey::Unknown);
+    }
+
+    #[tokio::test]
+    async fn request_timeout_answers_504_gateway_timeout() {
+        use axum::body::to_bytes;
+        use axum::middleware::from_fn_with_state;
+        use axum::routing::get;
+        use axum::Router;
+        use tower::ServiceExt;
+
+        // Handler sengaja lebih lambat dari timeout 0 detik supaya
+        // hasilnya deterministik, bukan balapan scheduler.
+        let state = Arc::new(LimitState::new(Arc::new(LimitConfig {
+            request_timeout_secs: 0,
+            ..LimitConfig::default()
+        })));
+        let app = Router::new()
+            .route(
+                "/slow",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    "selesai"
+                }),
+            )
+            .layer(from_fn_with_state(state, request_timeout));
+        let response = app
+            .oneshot(Request::builder().uri("/slow").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["error"]["code"], serde_json::json!("GATEWAY_TIMEOUT"));
     }
 
     #[test]

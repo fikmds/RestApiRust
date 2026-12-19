@@ -3,173 +3,67 @@
    tanpa style inline pada HTML agar kompatibel dengan CSP strict. */
 
 :root {
-  color-scheme: light;
-  --bg: #f3f6f5;
-  --bg-elevated: #eaf0ed;
-  --surface: #ffffff;
-  --surface-muted: #f0f4f2;
-  --surface-hover: #e5ece9;
-  --text: #0f1f19;
-  --muted: #4b6158;
-  --border: #cddad4;
-  --border-strong: #9fb3aa;
-  --accent: #09735d;
-  --accent-hover: #065947;
-  --on-accent: #ffffff;
-  --accent-soft: #dff2ec;
-  --accent-glow: rgb(9 115 93 / 0.12);
-  --danger: #b42318;
-  --danger-hover: #911c13;
-  --on-danger: #ffffff;
-  --danger-soft: #fef2f2;
-  --ok: #09735d;
-  --warn-soft: #fef7e6;
-  --warn-text: #7a4f01;
-  --focus: #09735d;
-  --code-bg: #f6f9f8;
-  --shadow-sm: 0 1px 2px rgb(10 30 24 / 0.05);
-  --shadow-md: 0 8px 24px rgb(10 30 24 / 0.08);
-  --shadow: 0 16px 36px rgb(10 30 24 / 0.16);
+  color-scheme: light dark;
+  --bg: light-dark(#f3f6f5, #0b110f);
+  --bg-elevated: light-dark(#eaf0ed, #111a17);
+  --surface: light-dark(#ffffff, #151f1b);
+  --surface-muted: light-dark(#f0f4f2, #1b2823);
+  --surface-hover: light-dark(#e5ece9, #22322c);
+  --text: light-dark(#0f1f19, #ebf3ef);
+  --muted: light-dark(#4b6158, #9eb3a9);
+  --border: light-dark(#cddad4, #2a3a33);
+  --border-strong: light-dark(#9fb3aa, #3f554b);
+  --accent: light-dark(#09735d, #2dd4bf);
+  --accent-hover: light-dark(#065947, #5eead4);
+  --on-accent: light-dark(#ffffff, #04241d);
+  --accent-soft: light-dark(#dff2ec, #11342c);
+  --accent-glow: light-dark(rgb(9 115 93 / 0.12), rgb(45 212 191 / 0.14));
+  --danger: light-dark(#b42318, #f87171);
+  --danger-hover: light-dark(#911c13, #fca5a5);
+  --on-danger: light-dark(#ffffff, #3b0808);
+  --danger-soft: light-dark(#fef2f2, #331616);
+  --ok: light-dark(#09735d, #2dd4bf);
+  --warn-soft: light-dark(#fef7e6, #32260f);
+  --warn-text: light-dark(#7a4f01, #fbbf24);
+  --focus: light-dark(#09735d, #2dd4bf);
+  --code-bg: light-dark(#f6f9f8, #0e1613);
+  --shadow-sm: 0 1px 2px light-dark(rgb(10 30 24 / 0.05), rgb(0 0 0 / 0.25));
+  --shadow-md: 0 8px 24px light-dark(rgb(10 30 24 / 0.08), rgb(0 0 0 / 0.35));
+  --shadow: 0 16px 36px light-dark(rgb(10 30 24 / 0.16), rgb(0 0 0 / 0.55));
 
-  --chip-get-bg: #dff2ea;
-  --chip-get-text: #065240;
-  --chip-post-bg: #e0ecfe;
-  --chip-post-text: #164182;
-  --chip-put-bg: #fef0cd;
-  --chip-put-text: #754b00;
-  --chip-patch-bg: #efe5fd;
-  --chip-patch-text: #4c2882;
-  --chip-delete-bg: #fde3e1;
-  --chip-delete-text: #921b12;
-  --chip-neutral-bg: #e5ebe8;
-  --chip-neutral-text: #34473e;
+  --chip-get-bg: light-dark(#dff2ea, #0d3a2f);
+  --chip-get-text: light-dark(#065240, #6ee7b7);
+  --chip-post-bg: light-dark(#e0ecfe, #172b47);
+  --chip-post-text: light-dark(#164182, #93c5fd);
+  --chip-put-bg: light-dark(#fef0cd, #3b2a0b);
+  --chip-put-text: light-dark(#754b00, #fcd34d);
+  --chip-patch-bg: light-dark(#efe5fd, #2b1d45);
+  --chip-patch-text: light-dark(#4c2882, #d8b4fe);
+  --chip-delete-bg: light-dark(#fde3e1, #3f1816);
+  --chip-delete-text: light-dark(#921b12, #fca5a5);
+  --chip-neutral-bg: light-dark(#e5ebe8, #24302b);
+  --chip-neutral-text: light-dark(#34473e, #bfd0c7);
 
-  --cat-downloader-bg: #e0f2fe;
-  --cat-downloader-text: #0369a1;
-  --cat-search-bg: #ede9fe;
-  --cat-search-text: #5b21b6;
-  --cat-facts-bg: #fef3c7;
-  --cat-facts-text: #92400e;
-  --cat-tools-bg: #dcfce7;
-  --cat-tools-text: #166534;
-  --cat-items-bg: #ffe4e6;
-  --cat-items-text: #9f1239;
-  --cat-system-bg: #e2e8f0;
-  --cat-system-text: #334155;
+  --cat-downloader-bg: light-dark(#e0f2fe, #0c2e42);
+  --cat-downloader-text: light-dark(#0369a1, #7dd3fc);
+  --cat-search-bg: light-dark(#ede9fe, #271b45);
+  --cat-search-text: light-dark(#5b21b6, #c4b5fd);
+  --cat-facts-bg: light-dark(#fef3c7, #38280b);
+  --cat-facts-text: light-dark(#92400e, #fcd34d);
+  --cat-tools-bg: light-dark(#dcfce7, #0f3622);
+  --cat-tools-text: light-dark(#166534, #86efac);
+  --cat-items-bg: light-dark(#ffe4e6, #3c1724);
+  --cat-items-text: light-dark(#9f1239, #fda4af);
+  --cat-system-bg: light-dark(#e2e8f0, #1e293b);
+  --cat-system-text: light-dark(#334155, #cbd5e1);
 }
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    color-scheme: dark;
-    --bg: #0b110f;
-    --bg-elevated: #111a17;
-    --surface: #151f1b;
-    --surface-muted: #1b2823;
-    --surface-hover: #22322c;
-    --text: #ebf3ef;
-    --muted: #9eb3a9;
-    --border: #2a3a33;
-    --border-strong: #3f554b;
-    --accent: #2dd4bf;
-    --accent-hover: #5eead4;
-    --on-accent: #04241d;
-    --accent-soft: #11342c;
-    --accent-glow: rgb(45 212 191 / 0.14);
-    --danger: #f87171;
-    --danger-hover: #fca5a5;
-    --on-danger: #3b0808;
-    --danger-soft: #331616;
-    --ok: #2dd4bf;
-    --warn-soft: #32260f;
-    --warn-text: #fbbf24;
-    --focus: #2dd4bf;
-    --code-bg: #0e1613;
-    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.25);
-    --shadow-md: 0 8px 24px rgb(0 0 0 / 0.35);
-    --shadow: 0 16px 36px rgb(0 0 0 / 0.55);
-
-    --chip-get-bg: #0d3a2f;
-    --chip-get-text: #6ee7b7;
-    --chip-post-bg: #172b47;
-    --chip-post-text: #93c5fd;
-    --chip-put-bg: #3b2a0b;
-    --chip-put-text: #fcd34d;
-    --chip-patch-bg: #2b1d45;
-    --chip-patch-text: #d8b4fe;
-    --chip-delete-bg: #3f1816;
-    --chip-delete-text: #fca5a5;
-    --chip-neutral-bg: #24302b;
-    --chip-neutral-text: #bfd0c7;
-
-    --cat-downloader-bg: #0c2e42;
-    --cat-downloader-text: #7dd3fc;
-    --cat-search-bg: #271b45;
-    --cat-search-text: #c4b5fd;
-    --cat-facts-bg: #38280b;
-    --cat-facts-text: #fcd34d;
-    --cat-tools-bg: #0f3622;
-    --cat-tools-text: #86efac;
-    --cat-items-bg: #3c1724;
-    --cat-items-text: #fda4af;
-    --cat-system-bg: #1e293b;
-    --cat-system-text: #cbd5e1;
-  }
+:root[data-theme='light'] {
+  color-scheme: light;
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg: #0b110f;
-  --bg-elevated: #111a17;
-  --surface: #151f1b;
-  --surface-muted: #1b2823;
-  --surface-hover: #22322c;
-  --text: #ebf3ef;
-  --muted: #9eb3a9;
-  --border: #2a3a33;
-  --border-strong: #3f554b;
-  --accent: #2dd4bf;
-  --accent-hover: #5eead4;
-  --on-accent: #04241d;
-  --accent-soft: #11342c;
-  --accent-glow: rgb(45 212 191 / 0.14);
-  --danger: #f87171;
-  --danger-hover: #fca5a5;
-  --on-danger: #3b0808;
-  --danger-soft: #331616;
-  --ok: #2dd4bf;
-  --warn-soft: #32260f;
-  --warn-text: #fbbf24;
-  --focus: #2dd4bf;
-  --code-bg: #0e1613;
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.25);
-  --shadow-md: 0 8px 24px rgb(0 0 0 / 0.35);
-  --shadow: 0 16px 36px rgb(0 0 0 / 0.55);
-
-  --chip-get-bg: #0d3a2f;
-  --chip-get-text: #6ee7b7;
-  --chip-post-bg: #172b47;
-  --chip-post-text: #93c5fd;
-  --chip-put-bg: #3b2a0b;
-  --chip-put-text: #fcd34d;
-  --chip-patch-bg: #2b1d45;
-  --chip-patch-text: #d8b4fe;
-  --chip-delete-bg: #3f1816;
-  --chip-delete-text: #fca5a5;
-  --chip-neutral-bg: #24302b;
-  --chip-neutral-text: #bfd0c7;
-
-  --cat-downloader-bg: #0c2e42;
-  --cat-downloader-text: #7dd3fc;
-  --cat-search-bg: #271b45;
-  --cat-search-text: #c4b5fd;
-  --cat-facts-bg: #38280b;
-  --cat-facts-text: #fcd34d;
-  --cat-tools-bg: #0f3622;
-  --cat-tools-text: #86efac;
-  --cat-items-bg: #3c1724;
-  --cat-items-text: #fda4af;
-  --cat-system-bg: #1e293b;
-  --cat-system-text: #cbd5e1;
 }
 
 * {
@@ -287,6 +181,49 @@ textarea:disabled {
   border-radius: 14px;
   padding: clamp(16px, 2.5vw, 24px);
   box-shadow: var(--shadow-sm);
+}
+
+.studio-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.studio-head h2 {
+  font-size: 1.2rem;
+}
+
+.cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
+  gap: 14px;
+}
+
+.result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.result-card h4 {
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.retry {
+  margin-top: 12px;
+}
+
+.updating {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .subcard {
@@ -650,6 +587,42 @@ dialog.app-dialog {
 
 dialog.app-dialog::backdrop {
   background: rgb(0 0 0 / 0.55);
+}
+
+@media (pointer: coarse) {
+  button,
+  .btn,
+  .btn-small,
+  .pill-tab,
+  .quick-chip,
+  .studio-tab,
+  .theme-toggle button,
+  .endpoint-button,
+  .check-field,
+  input:not([type='checkbox']):not([type='radio']),
+  select,
+  textarea,
+  audio {
+    min-height: 44px;
+  }
+
+  .btn-small {
+    padding-block: 8px;
+  }
+
+  .quick-chip {
+    padding-block: 6px;
+  }
+
+  .pill-tab {
+    padding-block: 9px;
+  }
+
+  input:not([type='checkbox']):not([type='radio']),
+  select,
+  textarea {
+    font-size: 16px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

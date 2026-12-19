@@ -4,7 +4,7 @@ use url::Url;
 
 use crate::modules::error::{ApiError, ApiResult};
 use crate::modules::state::AppState;
-use crate::modules::upstream::UpstreamError;
+use crate::modules::upstream::{retry_after_header, UpstreamError};
 
 use super::types::{
     BasicSearchQuery, DictionaryQuery, GitHubSearchQuery, MusicSearchQuery, WikipediaSearchQuery,
@@ -15,10 +15,11 @@ pub(crate) struct WikipediaSearchResult {
     pub query: String,
     pub lang: String,
     pub total_hits: u64,
+    pub total: u64,
     pub items: Vec<WikipediaItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct WikipediaItem {
     pub title: String,
     pub page_id: u64,
@@ -33,10 +34,11 @@ pub(crate) struct GitHubSearchResult {
     pub query: String,
     pub sort: String,
     pub total_count: u64,
+    pub total: u64,
     pub items: Vec<GitHubRepoItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct GitHubRepoItem {
     pub full_name: String,
     pub description: Option<String>,
@@ -57,10 +59,11 @@ pub(crate) struct GitHubRepoItem {
 pub(crate) struct CratesSearchResult {
     pub query: String,
     pub total: u64,
+    pub items: Vec<CrateItem>,
     pub crates: Vec<CrateItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct CrateItem {
     pub name: String,
     pub max_version: String,
@@ -79,10 +82,11 @@ pub(crate) struct MusicSearchResult {
     pub query: String,
     pub media: String,
     pub total: usize,
+    pub items: Vec<MusicTrack>,
     pub results: Vec<MusicTrack>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct MusicTrack {
     pub kind: Option<String>,
     pub track_name: String,
@@ -100,10 +104,12 @@ pub(crate) struct MusicTrack {
 pub(crate) struct BookSearchResult {
     pub query: String,
     pub num_found: u64,
+    pub total: u64,
+    pub items: Vec<BookItem>,
     pub books: Vec<BookItem>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct BookItem {
     pub title: String,
     pub authors: Vec<String>,
@@ -223,6 +229,7 @@ pub(crate) async fn wikipedia(
         query: query.q.clone(),
         lang: query.lang.clone(),
         total_hits,
+        total: total_hits,
         items,
     })
 }
@@ -301,6 +308,7 @@ pub(crate) async fn github(
         query: query.q.clone(),
         sort: query.sort.clone(),
         total_count,
+        total: total_count,
         items,
     })
 }
@@ -323,7 +331,7 @@ pub(crate) async fn crates(
         .map_err(UpstreamError::into_api_error)?;
 
     let total = json["meta"]["total"].as_u64().unwrap_or(0);
-    let crates = json["crates"]
+    let crates: Vec<CrateItem> = json["crates"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -351,6 +359,7 @@ pub(crate) async fn crates(
     Ok(CratesSearchResult {
         query: query.q.clone(),
         total,
+        items: crates.clone(),
         crates,
     })
 }
@@ -405,6 +414,7 @@ pub(crate) async fn music(
         query: query.q.clone(),
         media: query.media.clone(),
         total: results.len(),
+        items: results.clone(),
         results,
     })
 }
@@ -431,7 +441,7 @@ pub(crate) async fn books(
         .map_err(UpstreamError::into_api_error)?;
 
     let num_found = json["numFound"].as_u64().unwrap_or(0);
-    let books = json["docs"]
+    let books: Vec<BookItem> = json["docs"]
         .as_array()
         .map(|arr| {
             arr.iter()
@@ -479,6 +489,8 @@ pub(crate) async fn books(
     Ok(BookSearchResult {
         query: query.q.clone(),
         num_found,
+        total: num_found,
+        items: books.clone(),
         books,
     })
 }
@@ -514,6 +526,7 @@ pub(crate) async fn dictionary(
                 .chars()
                 .take(200)
                 .collect(),
+            retry_after: retry_after_header(&fetched.headers),
         }
         .into_api_error());
     }

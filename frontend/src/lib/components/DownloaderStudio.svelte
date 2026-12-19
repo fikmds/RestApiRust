@@ -26,21 +26,31 @@
 
   let loading = $state(false);
   let error = $state('');
+  let fieldErrors = $state<Record<string, string>>({});
   let lastUrl = $state('');
   let lastResponse = $state<ApiResponse | null>(null);
   let copyNote = $state('');
+  let controller: AbortController | null = null;
+  let requestSeq = 0;
+
+  let urlInputEl = $state<HTMLInputElement | null>(null);
+  let maxLinksEl = $state<HTMLInputElement | null>(null);
 
   let tiktokData = $state<TikTokResult | null>(null);
   let youtubeData = $state<YouTubeResult | null>(null);
   let extractData = $state<ExtractResult | null>(null);
   let probeData = $state<ProbeResult | null>(null);
 
+  let hasResult = $derived(
+    Boolean(tiktokData || youtubeData || extractData || probeData),
+  );
+
   const MODE_META: Record<
     Mode,
     { label: string; placeholder: string; examples: { label: string; url: string }[] }
   > = {
     tiktok: {
-      label: 'TikTok (No WM)',
+      label: 'TikTok (tanpa watermark)',
       placeholder: 'https://www.tiktok.com/@user/video/6718335390845095173',
       examples: [
         {
@@ -50,7 +60,7 @@
       ],
     },
     youtube: {
-      label: 'YouTube Info',
+      label: 'Info YouTube',
       placeholder: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
       examples: [
         {
@@ -64,7 +74,7 @@
       ],
     },
     extract: {
-      label: 'Universal URL Extract',
+      label: 'Ekstrak URL umum',
       placeholder: 'https://id.wikipedia.org/wiki/Kopi',
       examples: [
         { label: 'Wikipedia Kopi', url: 'https://id.wikipedia.org/wiki/Kopi' },
@@ -72,7 +82,7 @@
       ],
     },
     probe: {
-      label: 'File & Header Probe',
+      label: 'Periksa file & header',
       placeholder: 'https://www.rust-lang.org/static/images/rust-logo-blk.svg',
       examples: [
         {
@@ -84,9 +94,36 @@
     },
   };
 
+  function clearFieldError(key: string) {
+    if (!fieldErrors[key]) return;
+    const next = { ...fieldErrors };
+    delete next[key];
+    fieldErrors = next;
+  }
+
+  function cancel() {
+    controller?.abort();
+  }
+
+  function hideImage(event: Event) {
+    const img = event.currentTarget as HTMLImageElement | null;
+    if (!img) return;
+    img.hidden = true;
+    const link = img.closest('a.mini-img-link');
+    if (link instanceof HTMLElement) link.hidden = true;
+  }
+  function showImage(event: Event) {
+    (event.currentTarget as HTMLImageElement).hidden = false;
+  }
+
   function switchMode(next: Mode) {
+    if (loading) return;
+    requestSeq += 1;
+    controller?.abort();
+    controller = null;
     mode = next;
     error = '';
+    fieldErrors = {};
     copyNote = '';
     tiktokData = null;
     youtubeData = null;
@@ -96,6 +133,7 @@
   }
 
   function applyExample(url: string) {
+    if (loading) return;
     urlInput = url;
     void submit();
   }
@@ -106,72 +144,105 @@
 
   async function submit(event?: SubmitEvent) {
     event?.preventDefault();
+    error = '';
     const target = urlInput.trim();
+    const errors: Record<string, string> = {};
     if (!target) {
-      error = 'Masukkan URL target terlebih dahulu.';
+      errors.url = 'Masukkan URL target terlebih dahulu.';
+    } else {
+      try {
+        const parsed = new URL(target);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          errors.url = 'URL harus diawali http:// atau https://.';
+        }
+      } catch {
+        errors.url = 'Masukkan URL yang valid, diawali http:// atau https://.';
+      }
+    }
+    if (mode === 'extract') {
+      const max = Number(maxLinks);
+      if (!Number.isInteger(max) || max < 1 || max > 100) {
+        errors.max = 'Maksimal link harus bilangan bulat 1 sampai 100.';
+      }
+    }
+    fieldErrors = errors;
+    if (Object.keys(errors).length > 0) {
+      if (errors.url) urlInputEl?.focus();
+      else if (errors.max) maxLinksEl?.focus();
       return;
     }
 
+    const requestMode = mode;
+    const requestHd = hd;
+    const requestMaxLinks = maxLinks;
+    const seq = ++requestSeq;
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
     loading = true;
     error = '';
     copyNote = '';
-    tiktokData = null;
-    youtubeData = null;
-    extractData = null;
-    probeData = null;
-    lastResponse = null;
 
     const params = new URLSearchParams();
     params.set('url', target);
-    if (mode === 'tiktok') params.set('hd', String(hd));
-    if (mode === 'extract') params.set('max_links', String(maxLinks));
+    if (requestMode === 'tiktok') params.set('hd', String(requestHd));
+    if (requestMode === 'extract') params.set('max_links', String(requestMaxLinks));
 
-    const endpoint = `/api/downloader/${mode}?${params.toString()}`;
+    const endpoint = `/api/downloader/${requestMode}?${params.toString()}`;
     lastUrl = endpoint;
 
     try {
-      const res = await apiFetch(endpoint, { timeoutMs: 12_000 });
+      const res = await apiFetch(endpoint, {
+        timeoutMs: 12_000,
+        signal: current.signal,
+      });
+      if (seq !== requestSeq) return;
       lastResponse = res;
       if (!isSuccessStatus(res.status)) {
         error = errorMessage(res);
         return;
       }
-      if (mode === 'tiktok') {
+      if (requestMode === 'tiktok') {
         tiktokData = (parseJson(res.bodyText) as Envelope<TikTokResult>)?.data ?? null;
-      } else if (mode === 'youtube') {
+      } else if (requestMode === 'youtube') {
         youtubeData = (parseJson(res.bodyText) as Envelope<YouTubeResult>)?.data ?? null;
-      } else if (mode === 'extract') {
+      } else if (requestMode === 'extract') {
         extractData = (parseJson(res.bodyText) as Envelope<ExtractResult>)?.data ?? null;
       } else {
         probeData = (parseJson(res.bodyText) as Envelope<ProbeResult>)?.data ?? null;
       }
     } catch (err) {
+      if (seq !== requestSeq) return;
+      if (err instanceof NetworkError && err.kind === 'canceled') return;
       error = err instanceof NetworkError ? err.message : 'Gagal memproses URL.';
     } finally {
-      loading = false;
+      if (seq === requestSeq) {
+        loading = false;
+        controller = null;
+      }
     }
   }
 </script>
 
-<div class="studio-card">
+<div class="studio-card" aria-busy={loading} aria-labelledby="dl-title">
   <div class="studio-head">
     <div>
-      <h3>Media & URL Downloader</h3>
+      <h2 id="dl-title">Unduh media dan periksa URL</h2>
       <p class="hint">
-        Ekstrak video/audio TikTok tanpa watermark, metadata & thumbnail YouTube, media OpenGraph
-        dari halaman web apa pun, atau inspeksi ukuran & header file langsung (proteksi anti-SSRF aktif).
+        Ekstrak video dan audio TikTok tanpa watermark, metadata dan thumbnail YouTube, media dari
+        halaman web, atau periksa ukuran dan header file.
       </p>
     </div>
   </div>
 
-  <div class="pill-tabs" role="tablist" aria-label="Mode downloader">
+  <div class="pill-tabs" role="group" aria-label="Mode downloader">
     {#each Object.entries(MODE_META) as [id, meta] (id)}
       <button
         type="button"
-        role="tab"
-        aria-selected={mode === id}
+        aria-pressed={mode === id}
         class="pill-tab"
         class:active={mode === id}
+        disabled={loading}
         onclick={() => switchMode(id as Mode)}
       >
         {meta.label}
@@ -179,17 +250,25 @@
     {/each}
   </div>
 
-  <form class="dl-form" onsubmit={submit}>
+  <form class="dl-form" novalidate onsubmit={submit}>
     <div class="field dl-url-field">
       <label for="dl-url">URL Target</label>
       <input
         id="dl-url"
         class="input"
         type="url"
+        bind:this={urlInputEl}
         bind:value={urlInput}
         placeholder={MODE_META[mode].placeholder}
         autocomplete="off"
+        enterkeyhint="go"
+        aria-invalid={fieldErrors.url ? 'true' : undefined}
+        aria-describedby={fieldErrors.url ? 'dl-url-error' : undefined}
+        oninput={() => clearFieldError('url')}
       />
+      {#if fieldErrors.url}
+        <p class="error-text" id="dl-url-error">{fieldErrors.url}</p>
+      {/if}
     </div>
 
     {#if mode === 'tiktok'}
@@ -209,22 +288,40 @@
           type="number"
           min="1"
           max="100"
+          bind:this={maxLinksEl}
           bind:value={maxLinks}
+          aria-invalid={fieldErrors.max ? 'true' : undefined}
+          aria-describedby={fieldErrors.max ? 'dl-max-error' : undefined}
+          oninput={() => clearFieldError('max')}
         />
+        {#if fieldErrors.max}
+          <p class="error-text" id="dl-max-error">{fieldErrors.max}</p>
+        {/if}
       </div>
     {/if}
 
-    <div class="dl-submit">
+    <div class="dl-submit form-actions">
       <button type="submit" class="btn btn-primary" disabled={loading}>
         {loading ? 'Memproses...' : 'Ekstrak Sekarang'}
       </button>
+      {#if loading}
+        <button type="button" class="btn btn-small" onclick={cancel}>Batal</button>
+        {#if hasResult}
+          <span class="updating" role="status">Memperbarui…</span>
+        {/if}
+      {/if}
     </div>
   </form>
 
   <div class="quick-chips">
     <span class="hint">Coba cepat:</span>
     {#each MODE_META[mode].examples as ex (ex.url)}
-      <button type="button" class="quick-chip" onclick={() => applyExample(ex.url)}>
+      <button
+        type="button"
+        class="quick-chip"
+        disabled={loading}
+        onclick={() => applyExample(ex.url)}
+      >
         {ex.label}
       </button>
     {/each}
@@ -236,7 +333,10 @@
 
   {#if error}
     <div class="notice notice-error" role="alert">
-      <strong>Gagal mengekstrak:</strong> {error}
+      <p><strong>Gagal mengekstrak:</strong> {error}</p>
+      <button type="button" class="btn btn-small retry" onclick={() => void submit()}>
+        Coba lagi
+      </button>
     </div>
   {/if}
 
@@ -246,8 +346,10 @@
         <img
           class="cover-thumb"
           src={tiktokData.cover}
-          alt={tiktokData.title || 'Cover TikTok'}
+          alt={tiktokData.title || 'Sampul video TikTok'}
           loading="lazy"
+          referrerpolicy="no-referrer"
+          onerror={hideImage} onload={showImage}
         />
       {/if}
       <div class="result-body">
@@ -292,7 +394,7 @@
               target="_blank"
               rel="noopener noreferrer"
             >
-              Unduh Video (No Watermark)
+              Unduh Video (Tanpa Watermark)
             </a>
           {/if}
           {#if tiktokData.media.video_hd}
@@ -334,8 +436,10 @@
       <img
         class="yt-thumb"
         src={youtubeData.thumbnails.hq}
-        alt={youtubeData.title}
+        alt={`Thumbnail video: ${youtubeData.title}`}
         loading="lazy"
+        referrerpolicy="no-referrer"
+        onerror={hideImage} onload={showImage}
       />
       <div class="result-body">
         <div class="badges-row">
@@ -345,12 +449,12 @@
             <span class="tag">{formatSeconds(youtubeData.duration_secs)}</span>
           {/if}
           {#if youtubeData.view_count}
-            <span class="tag">{formatCompactNumber(youtubeData.view_count)} views</span>
+            <span class="tag">{formatCompactNumber(youtubeData.view_count)} tayangan</span>
           {/if}
         </div>
         <h4>{youtubeData.title}</h4>
         <p class="hint">
-          Channel:
+          Kanal:
           {#if youtubeData.channel_url}
             <a href={youtubeData.channel_url} target="_blank" rel="noopener noreferrer">
               {youtubeData.channel}
@@ -371,7 +475,7 @@
             target="_blank"
             rel="noopener noreferrer"
           >
-            Thumbnail MaxRes
+            Thumbnail resolusi maksimal
           </a>
           <a
             class="btn btn-small"
@@ -379,7 +483,7 @@
             target="_blank"
             rel="noopener noreferrer"
           >
-            Thumbnail HQ
+            Thumbnail kualitas tinggi
           </a>
           <a
             class="btn btn-small"
@@ -393,7 +497,7 @@
 
         {#if youtubeData.direct_formats.length > 0}
           <div class="formats-list">
-            <p class="hint"><strong>Format Stream Langsung:</strong></p>
+            <p class="hint"><strong>Format video langsung:</strong></p>
             <div class="download-actions">
               {#each youtubeData.direct_formats.slice(0, 6) as fmt (fmt.itag)}
                 <a
@@ -417,7 +521,9 @@
   {#if extractData}
     <div class="subcard extract-card">
       <div class="badges-row">
-        <span class="cat-badge cat-downloader">{extractData.kind}</span>
+        <span class="cat-badge cat-downloader">
+          {extractData.kind === 'direct_file' ? 'File langsung' : 'Halaman HTML'}
+        </span>
         <span class="tag">HTTP {extractData.status}</span>
         {#if extractData.content_type}
           <span class="tag mono">{extractData.content_type}</span>
@@ -479,7 +585,7 @@
 
         {#if extractData.media.videos.length > 0}
           <div class="link-group">
-            <h5>Video URL</h5>
+            <h5>URL video</h5>
             <ul class="media-links">
               {#each extractData.media.videos as v (v)}
                 <li><a href={v} target="_blank" rel="noopener noreferrer">{v}</a></li>
@@ -492,9 +598,15 @@
           <div class="link-group">
             <h5>Gambar ({extractData.media.images.length})</h5>
             <div class="img-strip">
-              {#each extractData.media.images.slice(0, 8) as img (img)}
+              {#each extractData.media.images.slice(0, 8) as img, idx (img)}
                 <a href={img} target="_blank" rel="noopener noreferrer" class="mini-img-link">
-                  <img src={img} alt="Extracted media" loading="lazy" />
+                  <img
+                    src={img}
+                    alt={`Gambar ${idx + 1} dari ${extractData.title ?? extractData.final_url}`}
+                    loading="lazy"
+                    referrerpolicy="no-referrer"
+                    onerror={hideImage} onload={showImage}
+                  />
                 </a>
               {/each}
             </div>
@@ -507,24 +619,24 @@
   {#if probeData}
     <div class="subcard probe-card">
       <div class="badges-row">
-        <span class="cat-badge cat-downloader">Probe Result</span>
+        <span class="cat-badge cat-downloader">Hasil pemeriksaan</span>
         <span class="tag">HTTP {probeData.status}</span>
         {#if probeData.accept_ranges}
           <span class="tag">Range: {probeData.accept_ranges}</span>
         {/if}
       </div>
       <dl class="kv-grid">
-        <div><dt>Final URL</dt><dd class="mono">{probeData.final_url}</dd></div>
-        <div><dt>MIME Type</dt><dd class="mono">{probeData.content_type ?? '-'}</dd></div>
+        <div><dt>URL akhir</dt><dd class="mono">{probeData.final_url}</dd></div>
+        <div><dt>Tipe MIME</dt><dd class="mono">{probeData.content_type ?? '-'}</dd></div>
         <div>
           <dt>Ukuran</dt>
           <dd>
             {probeData.content_length !== null ? formatBytes(probeData.content_length) : 'Tidak diketahui'}
           </dd>
         </div>
-        <div><dt>Filename</dt><dd class="mono">{probeData.filename ?? '-'}</dd></div>
+        <div><dt>Nama file</dt><dd class="mono">{probeData.filename ?? '-'}</dd></div>
         <div><dt>ETag</dt><dd class="mono">{probeData.etag ?? '-'}</dd></div>
-        <div><dt>Redirect Hops</dt><dd>{probeData.redirects.length}</dd></div>
+        <div><dt>Pengalihan</dt><dd>{probeData.redirects.length}</dd></div>
       </dl>
     </div>
   {/if}
@@ -535,16 +647,6 @@
 </div>
 
 <style>
-  .studio-card {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .studio-head h3 {
-    font-size: 1.2rem;
-  }
-
   .dl-form {
     display: flex;
     flex-wrap: wrap;
@@ -596,6 +698,10 @@
 
   .yt-thumb {
     aspect-ratio: 16 / 9;
+  }
+
+  .mini-img-link img {
+    aspect-ratio: 1 / 1;
   }
 
   .result-body {
@@ -676,7 +782,7 @@
 
   .kv-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
     gap: 12px;
     margin: 0;
   }

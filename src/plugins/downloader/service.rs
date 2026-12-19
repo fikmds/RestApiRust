@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::modules::error::{ApiError, ApiResult};
 use crate::modules::state::AppState;
-use crate::modules::upstream::UpstreamError;
+use crate::modules::upstream::{UpstreamError, MIN_FALLBACK_BUDGET};
 use crate::modules::validation::FieldError;
 
 use super::types::{ExtractQuery, TikTokQuery, UrlOnlyQuery};
@@ -27,6 +27,10 @@ pub(crate) struct TikTokResult {
     pub source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip)]
+    pub degraded: bool,
+    #[serde(skip)]
+    pub upstream_status: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -71,6 +75,10 @@ pub(crate) struct YouTubeResult {
     pub direct_formats: Vec<YouTubeFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    #[serde(skip)]
+    pub degraded: bool,
+    #[serde(skip)]
+    pub upstream_status: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +117,10 @@ pub(crate) struct ExtractResult {
     pub og_video: Option<String>,
     pub media: ExtractedMedia,
     pub redirects: Vec<String>,
+    #[serde(skip)]
+    pub degraded: bool,
+    #[serde(skip)]
+    pub upstream_status: Option<u16>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -138,6 +150,10 @@ pub(crate) struct ProbeResult {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub redirects: Vec<String>,
+    #[serde(skip)]
+    pub degraded: bool,
+    #[serde(skip)]
+    pub upstream_status: Option<u16>,
 }
 
 fn bad_url_field(message: impl Into<String>) -> ApiError {
@@ -176,12 +192,24 @@ pub(crate) async fn tiktok(state: &AppState, query: &TikTokQuery) -> ApiResult<T
         .append_pair("url", parsed.as_str())
         .append_pair("hd", if query.hd { "1" } else { "0" });
 
-    if let Ok(json) = state.upstream.get_json(tikwm_url.as_str()).await {
-        if json.get("code").and_then(Value::as_i64) == Some(0) {
-            if let Some(data) = json.get("data") {
-                return Ok(parse_tikwm_data(data));
+    let deadline = state.upstream.deadline();
+    let mut upstream_status = None;
+    match state
+        .upstream
+        .get_json_deadline(tikwm_url.as_str(), deadline)
+        .await
+    {
+        Ok(json) => {
+            if json.get("code").and_then(Value::as_i64) == Some(0) {
+                if let Some(data) = json.get("data") {
+                    return Ok(parse_tikwm_data(data));
+                }
             }
         }
+        Err(err) => upstream_status = err.upstream_status(),
+    }
+    if !deadline.has_at_least(MIN_FALLBACK_BUDGET) {
+        return Err(UpstreamError::Timeout.into_api_error());
     }
 
     // Fallback ke TikTok official oEmbed jika TikWM gagal/rate-limited.
@@ -200,7 +228,7 @@ pub(crate) async fn tiktok(state: &AppState, query: &TikTokQuery) -> ApiResult<T
 
     let oembed = state
         .upstream
-        .get_json(oembed_url.as_str())
+        .get_json_deadline(oembed_url.as_str(), deadline)
         .await
         .map_err(UpstreamError::into_api_error)?;
 
@@ -229,6 +257,8 @@ pub(crate) async fn tiktok(state: &AppState, query: &TikTokQuery) -> ApiResult<T
             "Upstream media stream tidak tersedia saat ini; menampilkan metadata resmi TikTok oEmbed."
                 .to_string(),
         ),
+        degraded: true,
+        upstream_status,
     })
 }
 
@@ -284,6 +314,8 @@ fn parse_tikwm_data(data: &Value) -> TikTokResult {
         stats,
         source: "tikwm",
         note: None,
+        degraded: false,
+        upstream_status: None,
     }
 }
 
@@ -341,11 +373,14 @@ pub(crate) async fn youtube(state: &AppState, query: &UrlOnlyQuery) -> ApiResult
 
     let watch_fetch_url = format!("{base}/watch?v={video_id}&hl=en");
 
+    let deadline = state.upstream.deadline();
     let (oembed_res, watch_res) = tokio::join!(
-        state.upstream.get_json(oembed_url.as_str()),
         state
             .upstream
-            .fetch_bytes(&watch_fetch_url, Some("text/html"))
+            .get_json_deadline(oembed_url.as_str(), deadline),
+        state
+            .upstream
+            .fetch_bytes_deadline(&watch_fetch_url, Some("text/html"), deadline)
     );
 
     let oembed = oembed_res.map_err(UpstreamError::into_api_error)?;
@@ -359,6 +394,19 @@ pub(crate) async fn youtube(state: &AppState, query: &UrlOnlyQuery) -> ApiResult
     let mut short_description = None;
     let mut keywords = Vec::new();
     let mut direct_formats = Vec::new();
+    let mut degraded = false;
+    let mut upstream_status = None;
+    match &watch_res {
+        Ok(fetched) if !(200..300).contains(&fetched.status) => {
+            degraded = true;
+            upstream_status = Some(fetched.status);
+        }
+        Err(err) => {
+            degraded = true;
+            upstream_status = err.upstream_status();
+        }
+        _ => {}
+    }
 
     if let Ok(fetched) = watch_res {
         let html_text = String::from_utf8_lossy(&fetched.body);
@@ -407,6 +455,9 @@ pub(crate) async fn youtube(state: &AppState, query: &UrlOnlyQuery) -> ApiResult
         }
     }
 
+    if direct_formats.is_empty() {
+        degraded = true;
+    }
     let note = if direct_formats.is_empty() {
         Some(
             "YouTube saat ini hanya mengekspor metadata & thumbnail tanpa URL stream langsung (memerlukan dekripsi signature JS/yt-dlp)."
@@ -438,6 +489,8 @@ pub(crate) async fn youtube(state: &AppState, query: &UrlOnlyQuery) -> ApiResult
         },
         direct_formats,
         note,
+        degraded,
+        upstream_status,
     })
 }
 
@@ -541,6 +594,8 @@ pub(crate) async fn extract(state: &AppState, query: &ExtractQuery) -> ApiResult
             og_video: None,
             media,
             redirects: fetched.redirects,
+            degraded: !(200..300).contains(&fetched.status),
+            upstream_status: (!(200..300).contains(&fetched.status)).then_some(fetched.status),
         });
     }
 
@@ -563,6 +618,8 @@ pub(crate) async fn extract(state: &AppState, query: &ExtractQuery) -> ApiResult
         og_video: parsed.og_video,
         media: parsed.media,
         redirects: fetched.redirects,
+        degraded: !(200..300).contains(&fetched.status),
+        upstream_status: (!(200..300).contains(&fetched.status)).then_some(fetched.status),
     })
 }
 
@@ -790,6 +847,10 @@ pub(crate) async fn probe(state: &AppState, query: &UrlOnlyQuery) -> ApiResult<P
         etag: probed.etag,
         last_modified: probed.last_modified,
         redirects: probed.redirects,
+        degraded: probed.used_fallback || !(200..300).contains(&probed.status),
+        upstream_status: probed
+            .fallback_status
+            .or_else(|| (!(200..300).contains(&probed.status)).then_some(probed.status)),
     })
 }
 

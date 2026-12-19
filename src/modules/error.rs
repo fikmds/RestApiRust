@@ -1,5 +1,9 @@
 //! Error API seragam: semua kegagalan keluar sebagai envelope
-//! `{ "success": false, "error": { "code", "message", "details"? } }`.
+//! `{ "success": false, "error": { "code", "message", "details"? },
+//! "meta": { "request_id" } }`. `meta.request_id` disuntikkan middleware
+//! `request_id` (nilai yang sama dengan header `x-request-id`), sejajar
+//! dengan `meta.request_id` pada envelope sukses; konstruktor di sini
+//! tidak mengisinya karena id baru diketahui di middleware terluar.
 //!
 //! Handler cukup mengembalikan `ApiResult<T>` dan memakai operator `?`
 //! dengan konstruktor di sini, misalnya
@@ -98,12 +102,15 @@ impl ApiError {
         }
     }
 
-    /// 408 — request melewati batas waktu.
-    pub fn request_timeout() -> Self {
+    /// 504 — request melewati batas waktu global server. Ini kegagalan
+    /// di sisi gateway/server menyelesaikan request tepat waktu, bukan
+    /// 408 (client terlalu lama mengirim request), jadi status dan
+    /// code-nya `504 GATEWAY_TIMEOUT`.
+    pub fn gateway_timeout() -> Self {
         Self::new(
-            StatusCode::REQUEST_TIMEOUT,
-            "REQUEST_TIMEOUT",
-            "request timed out",
+            StatusCode::GATEWAY_TIMEOUT,
+            "GATEWAY_TIMEOUT",
+            "gateway timeout",
         )
     }
 
@@ -331,6 +338,13 @@ mod tests {
             value["error"]["details"]["errors"][0]["code"],
             json!("REQUIRED")
         );
+    }
+
+    #[test]
+    fn gateway_timeout_is_504_not_408() {
+        let err = ApiError::gateway_timeout();
+        assert_eq!(err.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(err.code, "GATEWAY_TIMEOUT");
     }
 
     #[test]

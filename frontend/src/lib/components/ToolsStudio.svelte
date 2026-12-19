@@ -24,11 +24,14 @@
   let mode = $state<ToolMode>('qr');
   let loading = $state(false);
   let error = $state('');
+  let fieldErrors = $state<Record<string, string>>({});
   let copyNote = $state('');
   let lastUrl = $state('');
   let lastMethod = $state('GET');
   let lastRequestBody = $state<string | undefined>(undefined);
   let lastResponse = $state<ApiResponse | null>(null);
+  let controller: AbortController | null = null;
+  let requestSeq = 0;
 
   // QR
   let qrText = $state('https://rust-lang.org');
@@ -64,6 +67,10 @@
   // Time
   let timeInput = $state('now');
   let timeRes = $state<TimeResult | null>(null);
+
+  let hasResult = $derived(
+    Boolean(qrRes || hashRes || encodeRes || pwRes || textRes || timeRes),
+  );
 
   const TOOLS: Record<ToolMode, { label: string; hint: string }> = {
     qr: {
@@ -104,9 +111,41 @@
     'jwt-decode',
   ];
 
+  function clearFieldError(key: string) {
+    if (!fieldErrors[key]) return;
+    const next = { ...fieldErrors };
+    delete next[key];
+    fieldErrors = next;
+  }
+
+  function focusField(id: string) {
+    const el = document.getElementById(id);
+    if (el instanceof HTMLElement) {
+      el.focus();
+      if (el instanceof HTMLInputElement) el.select();
+    }
+  }
+
+  function cancel() {
+    controller?.abort();
+  }
+
+  function hideImage(event: Event) {
+    const img = event.currentTarget as HTMLImageElement | null;
+    if (img) img.hidden = true;
+  }
+  function showImage(event: Event) {
+    (event.currentTarget as HTMLImageElement).hidden = false;
+  }
+
   function switchMode(next: ToolMode) {
+    if (loading) return;
+    requestSeq += 1;
+    controller?.abort();
+    controller = null;
     mode = next;
     error = '';
+    fieldErrors = {};
     copyNote = '';
     lastResponse = null;
     qrRes = null;
@@ -117,20 +156,69 @@
     timeRes = null;
   }
 
-  function clearResults() {
-    error = '';
-    copyNote = '';
-    if (mode === 'qr') qrRes = null;
-    else if (mode === 'hash') hashRes = null;
-    else if (mode === 'encode') encodeRes = null;
-    else if (mode === 'password') pwRes = null;
-    else if (mode === 'text') textRes = null;
-    else timeRes = null;
-  }
-
   async function run(event?: SubmitEvent) {
     event?.preventDefault();
-    clearResults();
+    error = '';
+    const errors: Record<string, string> = {};
+
+    if (mode === 'qr') {
+      if (!qrText.trim()) {
+        errors.qr = 'Masukkan teks atau URL untuk QR Code.';
+      }
+      const size = Number(qrSize);
+      if (!Number.isInteger(size) || size < 128 || size > 1024) {
+        errors.qrSize = 'Ukuran harus bilangan bulat 128 sampai 1024.';
+      }
+    } else if (mode === 'hash') {
+      if (!hashText) {
+        errors.hashText = 'Masukkan teks yang ingin di-hash.';
+      }
+      if (hashAlgorithm === 'hmac-sha256' && !hashSecret) {
+        errors.hmac = "Kunci rahasia wajib diisi untuk HMAC-SHA256.";
+      }
+    } else if (mode === 'encode') {
+      if (!encodeInput) {
+        errors.encodeInput = 'Masukkan input yang akan diproses.';
+      }
+    } else if (mode === 'password') {
+      const length = Number(pwLength);
+      const count = Number(pwCount);
+      if (!Number.isInteger(length) || length < 6 || length > 128) {
+        errors.pwLength = 'Panjang harus bilangan bulat 6 sampai 128.';
+      }
+      if (!Number.isInteger(count) || count < 1 || count > 20) {
+        errors.pwCount = 'Jumlah harus bilangan bulat 1 sampai 20.';
+      }
+    } else if (mode === 'text') {
+      if (!textInput.trim()) {
+        errors.textInput = 'Masukkan teks yang ingin dianalisis.';
+      }
+    }
+
+    fieldErrors = errors;
+    if (Object.keys(errors).length > 0) {
+      const ids: Record<string, string> = {
+        qr: 'qr-text',
+        qrSize: 'qr-size',
+        hashText: 'hash-text',
+        hmac: "hash-secret",
+        encodeInput: 'encode-input',
+        pwLength: 'pw-length',
+        pwCount: 'pw-count',
+        textInput: 'text-input',
+      };
+      const first = Object.keys(errors)[0];
+      if (first && ids[first]) focusField(ids[first]);
+      return;
+    }
+
+    const requestMode = mode;
+    const seq = ++requestSeq;
+    controller?.abort();
+    const current = new AbortController();
+    controller = current;
+    error = '';
+    copyNote = '';
 
     let endpoint = '';
     let method = 'GET';
@@ -138,24 +226,15 @@
 
     if (mode === 'qr') {
       const text = qrText.trim();
-      if (!text) {
-        error = 'Masukkan teks atau URL untuk QR Code.';
-        return;
-      }
       const params = new URLSearchParams();
       params.set('text', text);
       params.set('size', String(qrSize));
       endpoint = `/api/tools/qr?${params.toString()}`;
     } else if (mode === 'hash') {
       const text = hashText;
-      if (!text) {
-        error = 'Masukkan teks yang ingin di-hash.';
-        return;
-      }
       const payload: Record<string, string> = { text, algorithm: hashAlgorithm };
       if (hashAlgorithm === 'hmac-sha256') {
         if (!hashSecret) {
-          error = 'Kunci rahasia wajib diisi untuk HMAC-SHA256.';
           return;
         }
         payload.secret = hashSecret;
@@ -164,10 +243,6 @@
       method = 'POST';
       body = JSON.stringify(payload);
     } else if (mode === 'encode') {
-      if (!encodeInput) {
-        error = 'Masukkan input yang akan diproses.';
-        return;
-      }
       endpoint = '/api/tools/encode';
       method = 'POST';
       body = JSON.stringify({ input: encodeInput, mode: encodeMode });
@@ -181,10 +256,6 @@
       params.set('uppercase', String(pwUppercase));
       endpoint = `/api/tools/password?${params.toString()}`;
     } else if (mode === 'text') {
-      if (!textInput.trim()) {
-        error = 'Masukkan teks yang ingin dianalisis.';
-        return;
-      }
       endpoint = '/api/tools/text';
       method = 'POST';
       body = JSON.stringify({
@@ -213,9 +284,11 @@
               headers: { 'content-type': 'application/json' },
               body,
               timeoutMs: 12_000,
+              signal: current.signal,
             }
-          : { method, timeoutMs: 12_000 },
+          : { method, timeoutMs: 12_000, signal: current.signal },
       );
+      if (seq !== requestSeq) return;
       lastResponse = res;
       if (!isSuccessStatus(res.status)) {
         error = errorMessage(res);
@@ -223,16 +296,21 @@
       }
       const json = parseJson(res.bodyText) as Envelope<unknown> | null;
       const data = json?.data;
-      if (mode === 'qr') qrRes = data as QrJsonResult;
-      else if (mode === 'hash') hashRes = data as HashResult;
-      else if (mode === 'encode') encodeRes = data as EncodeResult;
-      else if (mode === 'password') pwRes = data as PasswordResult;
-      else if (mode === 'text') textRes = data as TextResult;
+      if (requestMode === 'qr') qrRes = data as QrJsonResult;
+      else if (requestMode === 'hash') hashRes = data as HashResult;
+      else if (requestMode === 'encode') encodeRes = data as EncodeResult;
+      else if (requestMode === 'password') pwRes = data as PasswordResult;
+      else if (requestMode === 'text') textRes = data as TextResult;
       else timeRes = data as TimeResult;
     } catch (err) {
+      if (seq !== requestSeq) return;
+      if (err instanceof NetworkError && err.kind === 'canceled') return;
       error = err instanceof NetworkError ? err.message : 'Permintaan tool gagal.';
     } finally {
-      loading = false;
+      if (seq === requestSeq) {
+        loading = false;
+        controller = null;
+      }
     }
   }
 
@@ -241,17 +319,20 @@
   }
 
   function applyQr(text: string) {
+    if (loading) return;
     qrText = text;
     void run();
   }
 
   function applyEncode(input: string, nextMode: string) {
+    if (loading) return;
     encodeInput = input;
     encodeMode = nextMode;
     void run();
   }
 
   function applyTime(value: string) {
+    if (loading) return;
     timeInput = value;
     void run();
   }
@@ -267,25 +348,25 @@
   );
 </script>
 
-<div class="studio-card">
+<div class="studio-card" aria-busy={loading} aria-labelledby="tools-title">
   <div class="studio-head">
     <div>
-      <h3>Developer Tools</h3>
+      <h2 id="tools-title">Alat bantu pengembang</h2>
       <p class="hint">
-        Utilitas pengembang serba guna yang berjalan langsung di server Rust: QR, hash, encoding,
-        generator rahasia, analisis teks, dan konverter waktu.
+        Utilitas pengembang yang berjalan di server: QR, hash, encoding, generator rahasia,
+        analisis teks, dan konverter waktu.
       </p>
     </div>
   </div>
 
-  <div class="pill-tabs" role="tablist" aria-label="Pilih tool">
+  <div class="pill-tabs" role="group" aria-label="Pilih tool">
     {#each Object.entries(TOOLS) as [id, meta] (id)}
       <button
         type="button"
-        role="tab"
-        aria-selected={mode === id}
+        aria-pressed={mode === id}
         class="pill-tab"
         class:active={mode === id}
+        disabled={loading}
         onclick={() => switchMode(id as ToolMode)}
       >
         {meta.label}
@@ -295,7 +376,7 @@
 
   <p class="hint">{TOOLS[mode].hint}</p>
 
-  <form class="tools-form" onsubmit={run}>
+  <form class="tools-form" novalidate onsubmit={run}>
     {#if mode === 'qr'}
       <div class="field main-field">
         <label for="qr-text">Teks / URL</label>
@@ -307,11 +388,32 @@
           placeholder="https://contoh.com"
           maxlength="1000"
           autocomplete="off"
+          enterkeyhint="go"
+          aria-invalid={fieldErrors.qr ? 'true' : undefined}
+          aria-describedby={fieldErrors.qr ? 'qr-text-error' : undefined}
+          oninput={() => clearFieldError('qr')}
         />
+        {#if fieldErrors.qr}
+          <p class="error-text" id="qr-text-error">{fieldErrors.qr}</p>
+        {/if}
       </div>
       <div class="field num-field">
         <label for="qr-size">Ukuran (px)</label>
-        <input id="qr-size" class="input" type="number" min="128" max="1024" bind:value={qrSize} />
+        <input
+          id="qr-size"
+          class="input"
+          type="number"
+          min="128"
+          max="1024"
+          bind:value={qrSize}
+          enterkeyhint="done"
+          aria-invalid={fieldErrors.qrSize ? 'true' : undefined}
+          aria-describedby={fieldErrors.qrSize ? 'qr-size-error' : undefined}
+          oninput={() => clearFieldError('qrSize')}
+        />
+        {#if fieldErrors.qrSize}
+          <p class="error-text" id="qr-size-error">{fieldErrors.qrSize}</p>
+        {/if}
       </div>
     {:else if mode === 'hash'}
       <div class="field main-field">
@@ -323,7 +425,14 @@
           bind:value={hashText}
           placeholder="Teks untuk di-hash"
           autocomplete="off"
+          enterkeyhint="done"
+          aria-invalid={fieldErrors.hashText ? 'true' : undefined}
+          aria-describedby={fieldErrors.hashText ? 'hash-text-error' : undefined}
+          oninput={() => clearFieldError('hashText')}
         />
+        {#if fieldErrors.hashText}
+          <p class="error-text" id="hash-text-error">{fieldErrors.hashText}</p>
+        {/if}
       </div>
       <div class="field opt-field">
         <label for="hash-alg">Algoritma</label>
@@ -345,7 +454,14 @@
             bind:value={hashSecret}
             placeholder="secret"
             autocomplete="off"
+            enterkeyhint="done"
+            aria-invalid={fieldErrors.hmac ? 'true' : undefined}
+            aria-describedby={fieldErrors.hmac ? 'hash-secret-error' : undefined}
+            oninput={() => clearFieldError('hmac')}
           />
+          {#if fieldErrors.hmac}
+            <p class="error-text" id="hash-secret-error">{fieldErrors.hmac}</p>
+          {/if}
         </div>
       {/if}
     {:else if mode === 'encode'}
@@ -357,7 +473,13 @@
           rows="3"
           bind:value={encodeInput}
           placeholder="String atau token"
+          aria-invalid={fieldErrors.encodeInput ? 'true' : undefined}
+          aria-describedby={fieldErrors.encodeInput ? 'encode-input-error' : undefined}
+          oninput={() => clearFieldError('encodeInput')}
         ></textarea>
+        {#if fieldErrors.encodeInput}
+          <p class="error-text" id="encode-input-error">{fieldErrors.encodeInput}</p>
+        {/if}
       </div>
       <div class="field opt-field">
         <label for="encode-mode">Mode</label>
@@ -379,11 +501,39 @@
       </div>
       <div class="field num-field">
         <label for="pw-length">Panjang</label>
-        <input id="pw-length" class="input" type="number" min="6" max="128" bind:value={pwLength} />
+        <input
+          id="pw-length"
+          class="input"
+          type="number"
+          min="6"
+          max="128"
+          bind:value={pwLength}
+          enterkeyhint="next"
+          aria-invalid={fieldErrors.pwLength ? 'true' : undefined}
+          aria-describedby={fieldErrors.pwLength ? 'pw-length-error' : undefined}
+          oninput={() => clearFieldError('pwLength')}
+        />
+        {#if fieldErrors.pwLength}
+          <p class="error-text" id="pw-length-error">{fieldErrors.pwLength}</p>
+        {/if}
       </div>
       <div class="field num-field">
         <label for="pw-count">Jumlah</label>
-        <input id="pw-count" class="input" type="number" min="1" max="20" bind:value={pwCount} />
+        <input
+          id="pw-count"
+          class="input"
+          type="number"
+          min="1"
+          max="20"
+          bind:value={pwCount}
+          enterkeyhint="done"
+          aria-invalid={fieldErrors.pwCount ? 'true' : undefined}
+          aria-describedby={fieldErrors.pwCount ? 'pw-count-error' : undefined}
+          oninput={() => clearFieldError('pwCount')}
+        />
+        {#if fieldErrors.pwCount}
+          <p class="error-text" id="pw-count-error">{fieldErrors.pwCount}</p>
+        {/if}
       </div>
       {#if pwFormat === 'password'}
         <label class="check-field">
@@ -408,7 +558,13 @@
           rows="4"
           bind:value={textInput}
           placeholder="Tempel teks di sini"
+          aria-invalid={fieldErrors.textInput ? 'true' : undefined}
+          aria-describedby={fieldErrors.textInput ? 'text-input-error' : undefined}
+          oninput={() => clearFieldError('textInput')}
         ></textarea>
+        {#if fieldErrors.textInput}
+          <p class="error-text" id="text-input-error">{fieldErrors.textInput}</p>
+        {/if}
       </div>
       <div class="field opt-field">
         <label for="text-op">Operasi</label>
@@ -433,11 +589,12 @@
           bind:value={timeInput}
           placeholder="now / 1700000000 / 2026-01-01 / RFC3339"
           autocomplete="off"
+          enterkeyhint="done"
         />
       </div>
     {/if}
 
-    <div class="submit-field">
+    <div class="submit-field form-actions">
       <button type="submit" class="btn btn-primary" disabled={loading}>
         {loading
           ? 'Memproses...'
@@ -448,21 +605,37 @@
               : mode === 'encode'
                 ? 'Proses'
                 : mode === 'password'
-                  ? 'Generate'
+                  ? 'Buat'
                   : mode === 'text'
                     ? 'Olah Teks'
                     : 'Konversi'}
       </button>
+      {#if loading}
+        <button type="button" class="btn btn-small" onclick={cancel}>Batal</button>
+        {#if hasResult}
+          <span class="updating" role="status">Memperbarui…</span>
+        {/if}
+      {/if}
     </div>
   </form>
 
   {#if mode === 'qr'}
     <div class="quick-chips">
       <span class="hint">Contoh:</span>
-      <button type="button" class="quick-chip" onclick={() => applyQr('https://rust-lang.org')}>
+      <button
+        type="button"
+        class="quick-chip"
+        disabled={loading}
+        onclick={() => applyQr('https://rust-lang.org')}
+      >
         rust-lang.org
       </button>
-      <button type="button" class="quick-chip" onclick={() => applyQr('https://github.com')}>
+      <button
+        type="button"
+        class="quick-chip"
+        disabled={loading}
+        onclick={() => applyQr('https://github.com')}
+      >
         github.com
       </button>
     </div>
@@ -472,6 +645,7 @@
       <button
         type="button"
         class="quick-chip"
+        disabled={loading}
         onclick={() => applyEncode('RestApiRust', 'base64-encode')}
       >
         Base64 encode
@@ -479,6 +653,7 @@
       <button
         type="button"
         class="quick-chip"
+        disabled={loading}
         onclick={() => applyEncode('UmVzdEFwaVJ1c3Q=', 'base64-decode')}
       >
         Base64 decode
@@ -486,6 +661,7 @@
       <button
         type="button"
         class="quick-chip"
+        disabled={loading}
         onclick={() =>
           applyEncode(
             [
@@ -502,11 +678,28 @@
   {:else if mode === 'time'}
     <div class="quick-chips">
       <span class="hint">Contoh:</span>
-      <button type="button" class="quick-chip" onclick={() => applyTime('now')}>sekarang</button>
-      <button type="button" class="quick-chip" onclick={() => applyTime('1700000000')}>
+      <button
+        type="button"
+        class="quick-chip"
+        disabled={loading}
+        onclick={() => applyTime('now')}
+      >
+        sekarang
+      </button>
+      <button
+        type="button"
+        class="quick-chip"
+        disabled={loading}
+        onclick={() => applyTime('1700000000')}
+      >
         unix 1700000000
       </button>
-      <button type="button" class="quick-chip" onclick={() => applyTime('2026-01-01')}>
+      <button
+        type="button"
+        class="quick-chip"
+        disabled={loading}
+        onclick={() => applyTime('2026-01-01')}
+      >
         2026-01-01
       </button>
     </div>
@@ -517,12 +710,23 @@
   {/if}
 
   {#if error}
-    <div class="notice notice-error" role="alert">{error}</div>
+    <div class="notice notice-error" role="alert">
+      <p>{error}</p>
+      <button type="button" class="btn btn-small retry" onclick={() => void run()}>
+        Coba lagi
+      </button>
+    </div>
   {/if}
 
   {#if qrRes}
     <div class="qr-result subcard">
-      <img class="qr-img" src={qrRes.svg_data_uri} alt={`QR Code untuk ${qrRes.text}`} />
+      <img
+        class="qr-img"
+        src={qrRes.svg_data_uri}
+        alt={`QR Code untuk ${qrRes.text}`}
+        referrerpolicy="no-referrer"
+        onerror={hideImage} onload={showImage}
+      />
       <div class="qr-meta">
         <div class="badges-row">
           <span class="cat-badge cat-tools">QR Code</span>
@@ -679,16 +883,6 @@
 </div>
 
 <style>
-  .studio-card {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .studio-head h3 {
-    font-size: 1.2rem;
-  }
-
   .tools-form {
     display: flex;
     flex-wrap: wrap;
@@ -749,7 +943,9 @@
   .qr-img {
     width: 180px;
     height: 180px;
+    aspect-ratio: 1 / 1;
     max-width: 100%;
+    object-fit: contain;
     border: 1px solid var(--border);
     border-radius: 10px;
     background: #ffffff;

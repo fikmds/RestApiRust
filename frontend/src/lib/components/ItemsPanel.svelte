@@ -229,7 +229,18 @@
       next.tags = 'Tiap tag maks 50 karakter.';
     }
     formErrors = next;
-    return Object.keys(next).length === 0;
+    const first = Object.keys(next)[0];
+    if (first) {
+      const ids: Record<string, string> = {
+        name: 'item-form-name',
+        description: 'item-form-description',
+        quantity: 'item-form-quantity',
+        tags: 'item-form-tags',
+      };
+      if (ids[first]) document.getElementById(ids[first])?.focus();
+      return false;
+    }
+    return true;
   }
 
   async function save(event: SubmitEvent) {
@@ -321,7 +332,12 @@
   }
 </script>
 
-<section class="panel" id="item" aria-labelledby="item-title">
+<section
+  class="panel"
+  id="item"
+  aria-labelledby="item-title"
+  aria-busy={loadState === 'loading'}
+>
   <div class="section-head">
     <div>
       <h2 id="item-title">Item</h2>

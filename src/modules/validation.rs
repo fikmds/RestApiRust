@@ -20,6 +20,7 @@
 //! opsional bukan error; pakai [`required`] untuk field wajib.
 
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use serde::Serialize;
@@ -81,6 +82,24 @@ impl ValidationErrors {
         self.errors.extend(other);
     }
 
+    /// Gabungkan error dari query guard, melewati yang `(field, code)`-nya
+    /// sudah dilaporkan extractor sendiri. Guard dan implementasi
+    /// `ValidateQuery` sama-sama menolak key tak dikenal/duplikat (dengan
+    /// teks message yang bisa berbeda), jadi tanpa dedupe ini satu
+    /// masalah yang sama muncul dua kali; error nilai dari extractor
+    /// (kode berbeda) tetap ikut teragregasi.
+    pub fn extend_guard_errors(&mut self, guard_errors: Vec<FieldError>) {
+        for error in guard_errors {
+            let already_reported = self
+                .errors
+                .iter()
+                .any(|existing| existing.field == error.field && existing.code == error.code);
+            if !already_reported {
+                self.errors.push(error);
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.errors.is_empty()
     }
@@ -136,6 +155,29 @@ impl IntoIterator for ValidationErrors {
 
     fn into_iter(self) -> Self::IntoIter {
         self.errors.into_iter()
+    }
+}
+
+/// Error key query (tak dikenal/duplikat) yang ditemukan middleware
+/// query guard pada request `GET`, dititipkan lewat request extensions
+/// alih-alih langsung ditolak. Extractor [`crate::modules::extractors::ValidatedQuery`]
+/// mengambilnya (`take`) dan menggabungkannya dengan error nilai dari
+/// `ValidateQuery` dalam satu respons 400; bila handler tidak memakai
+/// extractor query, guard melihat titipan ini masih ada setelah handler
+/// jalan dan mengganti responsnya dengan 400 berisi error guard saja.
+/// `Arc<Mutex<..>>` karena guard dan extractor memegang salinan yang
+/// sama: `take` oleh extractor adalah sinyal "sudah teragregasi".
+#[derive(Debug, Clone, Default)]
+pub struct QueryGuardErrors(Arc<Mutex<Option<Vec<FieldError>>>>);
+
+impl QueryGuardErrors {
+    pub fn new(errors: Vec<FieldError>) -> Self {
+        Self(Arc::new(Mutex::new(Some(errors))))
+    }
+
+    /// Ambil error titipan; panggilan berikutnya mengembalikan `None`.
+    pub fn take(&self) -> Option<Vec<FieldError>> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner()).take()
     }
 }
 
@@ -851,6 +893,40 @@ mod tests {
         let details = err.details.expect("details");
         assert_eq!(details["errors"][0]["field"], json!("name"));
         assert_eq!(details["errors"][1]["code"], json!("OUT_OF_RANGE"));
+    }
+
+    #[test]
+    fn guard_errors_merge_without_duplicating_field_and_code() {
+        let mut errors = ValidationErrors::new();
+        errors.push("page", "INVALID_VALUE", "page must be a positive integer");
+        errors.push(
+            "foo",
+            "UNKNOWN_FIELD",
+            "unknown query parameter \"foo\": expected one of page",
+        );
+        errors.extend_guard_errors(vec![
+            // Sama field+code dengan laporan extractor (message beda):
+            // tidak boleh dobel.
+            FieldError::new("foo", "UNKNOWN_FIELD", "unknown query parameter \"foo\""),
+            FieldError::new(
+                "page",
+                "DUPLICATE_FIELD",
+                "query parameter page must appear at most once",
+            ),
+        ]);
+        let fields: Vec<(&str, &str)> = errors
+            .errors()
+            .iter()
+            .map(|e| (e.field.as_str(), e.code.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("page", "INVALID_VALUE"),
+                ("foo", "UNKNOWN_FIELD"),
+                ("page", "DUPLICATE_FIELD"),
+            ]
+        );
     }
 
     #[test]

@@ -1,7 +1,13 @@
 //! Helper respons sukses seragam: `{ "success": true, "data": ... }`
-//! dengan `meta` opsional. Pengecualian: 204 No Content memang tanpa
-//! body sama sekali (sesuai HTTP), jadi [`no_content`] dan
-//! [`options_response`] tidak memakai envelope.
+//! dengan `meta` opsional. Middleware `request_id` selalu menggabungkan
+//! `meta.request_id` (sama dengan header `x-request-id`) ke envelope
+//! JSON API: `meta` yang sudah ada (mis. `meta.pagination` dari
+//! [`paginated`]) dipertahankan, hanya kunci `request_id` yang
+//! ditambah/ditimpa. Envelope error memakai tempat yang sama,
+//! `meta.request_id` di level atas. Pengecualian: 204 No Content
+//! memang tanpa body sama sekali (sesuai HTTP), jadi [`no_content`]
+//! dan [`options_response`] tidak memakai envelope dan tidak membawa
+//! `request_id` di body (header-nya tetap ada).
 
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

@@ -26,7 +26,19 @@ async fn spawn_mock_upstream() -> String {
         // TikWM mock
         .route(
             "/api/",
-            get(|| async {
+            get(|Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                let url = params.get("url").cloned().unwrap_or_default();
+                if url.contains("fallbackcase") {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+                    return (StatusCode::TOO_MANY_REQUESTS, headers, "secret-preview-body")
+                        .into_response();
+                }
+                if url.contains("slowfail") {
+                    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "secret-preview-body")
+                        .into_response();
+                }
                 Json(json!({
                     "code": 0,
                     "msg": "success",
@@ -51,6 +63,7 @@ async fn spawn_mock_upstream() -> String {
                         }
                     }
                 }))
+                .into_response()
             }),
         )
         // TikTok oEmbed mock
@@ -58,6 +71,9 @@ async fn spawn_mock_upstream() -> String {
             "/oembed",
             get(|Query(params): Query<std::collections::HashMap<String, String>>| async move {
                 let url = params.get("url").cloned().unwrap_or_default();
+                if url.contains("slowfail") {
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                }
                 if url.contains("youtube.com") {
                     Json(json!({
                         "title": "Belajar Rust Axum",
@@ -234,6 +250,16 @@ async fn spawn_mock_upstream() -> String {
         .route(
             "/api/v2/entries/en/{word}",
             get(|axum::extract::Path(word): axum::extract::Path<String>| async move {
+                if word == "ratelimited" {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
+                    return (StatusCode::TOO_MANY_REQUESTS, headers, "secret-preview-body")
+                        .into_response();
+                }
+                if word == "boom" {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "secret-preview-body")
+                        .into_response();
+                }
                 if word == "notfoundword" {
                     return (StatusCode::NOT_FOUND, Json(json!({ "title": "No Definitions Found" })))
                         .into_response();
@@ -323,7 +349,20 @@ async fn spawn_mock_upstream() -> String {
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
                 (StatusCode::OK, headers, b"PK\x03\x04demo".to_vec())
             }),
-        );
+        )
+        .route(
+            "/head-reject",
+            head(|| async { StatusCode::METHOD_NOT_ALLOWED }).get(|| async {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+                headers.insert(
+                    header::CONTENT_RANGE,
+                    HeaderValue::from_static("bytes 0-0/4096"),
+                );
+                (StatusCode::PARTIAL_CONTENT, headers, vec![0u8])
+            }),
+        )
+        .route("/gone", head(|| async { StatusCode::NOT_FOUND }));
 
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -336,8 +375,13 @@ async fn spawn_mock_upstream() -> String {
 }
 
 fn app_with_mock_upstream(base: &str) -> axum::Router {
+    app_with_mock_timeout(base, UpstreamConfig::default().timeout_ms)
+}
+
+fn app_with_mock_timeout(base: &str, timeout_ms: u64) -> axum::Router {
     build_app_with_config(Config {
         upstream: UpstreamConfig {
+            timeout_ms,
             allow_private_urls: true,
             tikwm_base: base.to_string(),
             tiktok_oembed_base: base.to_string(),
@@ -501,6 +545,18 @@ async fn facts_endpoints_work_offline_and_with_mock_wiki() {
     assert!(body["data"]["total_local"].as_u64().unwrap() >= 1);
     assert_eq!(body["data"]["wiki_status"], json!("ok"));
     assert!(body["data"]["total_wiki"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        body["data"]["total"].as_u64().unwrap(),
+        body["data"]["total_local"].as_u64().unwrap()
+            + body["data"]["total_wiki"].as_u64().unwrap()
+    );
+    assert_eq!(
+        body["data"]["items"].as_array().unwrap().len() as u64,
+        body["data"]["total"].as_u64().unwrap()
+    );
+    assert_eq!(body["meta"]["limit"], json!(10));
+    assert_eq!(body["meta"]["total"], body["data"]["total"]);
+    assert_eq!(body["meta"]["returned"], body["data"]["total"]);
 
     // Random curated & live
     let (status, _h, body) = request_json(
@@ -536,6 +592,12 @@ async fn facts_endpoints_work_offline_and_with_mock_wiki() {
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["data"]["entries"][0]["year"], json!(1945));
+    assert_eq!(body["data"]["items"], body["data"]["entries"]);
+    assert_eq!(body["data"]["total"], json!(1));
+    assert_eq!(body["meta"]["limit"], json!(10));
+    assert_eq!(body["meta"]["returned"], json!(1));
+    assert_eq!(body["meta"]["total"], json!(1));
+    assert!(body["meta"]["request_id"].as_str().is_some());
 
     let (status, _h, body) = request_json(
         &app,
@@ -553,6 +615,9 @@ async fn facts_endpoints_work_offline_and_with_mock_wiki() {
         request_json(&app, "GET", "/api/facts/quotes?q=kode", None, None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert!(body["data"]["total"].as_u64().unwrap() >= 1);
+    assert_eq!(body["data"]["items"], body["data"]["quotes"]);
+    assert_eq!(body["meta"]["total"], body["data"]["total"]);
+    assert_eq!(body["meta"]["limit"], json!(5));
 }
 
 #[tokio::test]
@@ -570,6 +635,12 @@ async fn search_endpoints_work_against_mock_upstreams() {
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["data"]["items"][0]["title"], json!("Kopi"));
+    assert_eq!(body["data"]["total"], json!(42));
+    assert_eq!(body["data"]["total_hits"], json!(42));
+    assert_eq!(body["meta"]["limit"], json!(10));
+    assert_eq!(body["meta"]["returned"], json!(1));
+    assert_eq!(body["meta"]["total"], json!(42));
+    assert!(body["meta"]["request_id"].as_str().is_some());
     assert!(!body["data"]["items"][0]["snippet"]
         .as_str()
         .unwrap()
@@ -588,16 +659,24 @@ async fn search_endpoints_work_against_mock_upstreams() {
         body["data"]["items"][0]["full_name"],
         json!("tokio-rs/axum")
     );
+    assert_eq!(body["data"]["total"], json!(2));
+    assert_eq!(body["data"]["total_count"], json!(2));
+    assert_eq!(body["meta"]["total"], json!(2));
 
     let (status, _h, body) =
         request_json(&app, "GET", "/api/search/crates?q=axum", None, None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["data"]["crates"][0]["name"], json!("axum"));
+    assert_eq!(body["data"]["items"], body["data"]["crates"]);
+    assert_eq!(body["data"]["total"], json!(1));
+    assert_eq!(body["meta"]["returned"], json!(1));
 
     let (status, _h, body) =
         request_json(&app, "GET", "/api/search/music?q=coldplay", None, None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["data"]["results"][0]["track_name"], json!("Yellow"));
+    assert_eq!(body["data"]["items"], body["data"]["results"]);
+    assert_eq!(body["data"]["total"], json!(1));
 
     let (status, _h, body) =
         request_json(&app, "GET", "/api/search/books?q=rust", None, None).await;
@@ -606,6 +685,9 @@ async fn search_endpoints_work_against_mock_upstreams() {
         body["data"]["books"][0]["title"],
         json!("The Rust Programming Language")
     );
+    assert_eq!(body["data"]["items"], body["data"]["books"]);
+    assert_eq!(body["data"]["total"], json!(1));
+    assert_eq!(body["data"]["num_found"], json!(1));
 
     let (status, _h, body) = request_json(
         &app,
@@ -617,6 +699,11 @@ async fn search_endpoints_work_against_mock_upstreams() {
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["data"]["word"], json!("serendipity"));
+    assert!(
+        body["meta"].get("limit").is_none(),
+        "dictionary non-list: {body}"
+    );
+    assert!(body["meta"]["request_id"].as_str().is_some());
 
     let (status, _h, body) = request_json(
         &app,
@@ -700,4 +787,85 @@ async fn downloader_endpoints_and_ssrf_protection_work() {
         );
         assert_eq!(assert_error_shape(&body), "URL_BLOCKED", "{blocked}");
     }
+}
+
+#[tokio::test]
+async fn upstream_errors_degraded_and_deadline_budget() {
+    let base = spawn_mock_upstream().await;
+    let app = app_with_mock_upstream(&base);
+
+    // Upstream 429 -> client 429 + Retry-After, tanpa preview body.
+    let (status, headers, body) = request_json(
+        &app,
+        "GET",
+        "/api/search/dictionary?word=ratelimited",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "body: {body}");
+    assert_eq!(header_str(&headers, header::RETRY_AFTER.as_str()), "7");
+    assert_eq!(body["error"]["details"]["upstream_status"], json!(429));
+    assert!(body["error"]["details"].get("preview").is_none());
+    assert!(!body.to_string().contains("secret-preview-body"));
+
+    // Upstream 5xx lain -> 502 UPSTREAM_ERROR, tanpa preview.
+    let (status, _h, body) =
+        request_json(&app, "GET", "/api/search/dictionary?word=boom", None, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(assert_error_shape(&body), "UPSTREAM_ERROR");
+    assert_eq!(body["error"]["details"]["upstream_status"], json!(500));
+    assert!(body["error"]["details"].get("preview").is_none());
+    assert!(!body.to_string().contains("secret-preview-body"));
+
+    // TikTok fallback oEmbed ditandai degraded + status upstream pemicu.
+    let (status, _h, body) = request_json(
+        &app,
+        "GET",
+        "/api/downloader/tiktok?url=https://www.tiktok.com/@x/video/fallbackcase",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["source"], json!("tiktok-oembed-fallback"));
+    assert_eq!(body["meta"]["degraded"], json!(true));
+    assert_eq!(body["meta"]["upstream_status"], json!(429));
+
+    // Probe HEAD 405 -> GET Range fallback ditandai degraded.
+    let uri = format!("/api/downloader/probe?url={base}/head-reject");
+    let (status, _h, body) = request_json(&app, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["status"], json!(206));
+    assert_eq!(body["data"]["content_length"], json!(4096));
+    assert_eq!(body["meta"]["degraded"], json!(true));
+    assert_eq!(body["meta"]["upstream_status"], json!(405));
+
+    // Probe status non-2xx tetap sukses terdegradasi, bukan error.
+    let uri = format!("/api/downloader/probe?url={base}/gone");
+    let (status, _h, body) = request_json(&app, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["data"]["status"], json!(404));
+    assert_eq!(body["meta"]["degraded"], json!(true));
+    assert_eq!(body["meta"]["upstream_status"], json!(404));
+
+    // Budget total: tikwm gagal 150ms + fallback oEmbed lambat 2 dtk,
+    // timeout per-request 200ms -> budget 1,2 dtk -> 504, bukan menunggu fallback.
+    let app = app_with_mock_timeout(&base, 200);
+    let started = std::time::Instant::now();
+    let (status, _h, body) = request_json(
+        &app,
+        "GET",
+        "/api/downloader/tiktok?url=https://www.tiktok.com/@x/video/slowfail",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "body: {body}");
+    assert_eq!(assert_error_shape(&body), "UPSTREAM_TIMEOUT");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1900),
+        "deadline budget tidak memotong fallback: {:?}",
+        started.elapsed()
+    );
 }

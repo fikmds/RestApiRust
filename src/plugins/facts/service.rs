@@ -3,9 +3,9 @@ use serde::Serialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::modules::error::{ApiError, ApiResult};
+use crate::modules::error::ApiResult;
 use crate::modules::state::AppState;
-use crate::modules::upstream::UpstreamError;
+use crate::modules::upstream::{UpstreamDeadline, UpstreamError, MIN_FALLBACK_BUDGET};
 use crate::plugins::search::service::strip_html_tags_and_entities;
 
 use super::data::{CuratedFact, CURATED_FACTS, CURATED_QUOTES};
@@ -19,8 +19,15 @@ pub(crate) struct FactsSearchResult {
     pub total_local: usize,
     pub total_wiki: usize,
     pub wiki_status: &'static str,
+    pub total: usize,
+    /// Gabungan kanonik local+wiki (objek apa adanya dari kedua array lama).
+    pub items: Vec<Value>,
     pub local_facts: Vec<FactItem>,
     pub wiki_facts: Vec<WikiFactItem>,
+    #[serde(skip)]
+    pub degraded: bool,
+    #[serde(skip)]
+    pub upstream_status: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,7 +42,7 @@ pub(crate) struct FactItem {
     pub origin: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct WikiFactItem {
     pub title: String,
     pub extract: String,
@@ -55,6 +62,10 @@ pub(crate) struct RandomFactResult {
     pub source: String,
     pub source_url: Option<String>,
     pub origin: &'static str,
+    #[serde(skip)]
+    pub degraded: bool,
+    #[serde(skip)]
+    pub upstream_status: Option<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,17 +75,18 @@ pub(crate) struct OnThisDayResult {
     pub kind: String,
     pub lang: String,
     pub total: usize,
+    pub items: Vec<OnThisDayEntry>,
     pub entries: Vec<OnThisDayEntry>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct OnThisDayEntry {
     pub year: Option<i64>,
     pub text: String,
     pub pages: Vec<OnThisDayPage>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct OnThisDayPage {
     pub title: String,
     pub description: Option<String>,
@@ -87,10 +99,15 @@ pub(crate) struct QuotesResult {
     pub query: Option<String>,
     pub lang: String,
     pub total: usize,
+    pub items: Vec<QuoteItem>,
     pub quotes: Vec<QuoteItem>,
+    #[serde(skip)]
+    pub degraded: bool,
+    #[serde(skip)]
+    pub upstream_status: Option<u16>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct QuoteItem {
     pub text: String,
     pub author: String,
@@ -181,16 +198,27 @@ pub(crate) async fn search(
         .map(|(_, f)| to_fact_item(f))
         .collect();
 
-    let (wiki_facts, wiki_status) = if query.include_wiki {
+    let (wiki_facts, wiki_status, degraded, upstream_status) = if query.include_wiki {
         let wiki_lang = if query.lang == "en" { "en" } else { "id" };
-        match fetch_wiki_facts(state, &query.q, wiki_lang, query.limit.min(5)).await {
-            Ok(items) => (items, "ok"),
-            Err(_) => (Vec::new(), "unavailable"),
+        let deadline = state.upstream.deadline();
+        match fetch_wiki_facts(state, &query.q, wiki_lang, query.limit.min(5), deadline).await {
+            Ok((items, degraded, status)) => (items, "ok", degraded, status),
+            Err(err) => (Vec::new(), "unavailable", true, err.upstream_status()),
         }
     } else {
-        (Vec::new(), "skipped")
+        (Vec::new(), "skipped", false, None)
     };
 
+    let total = local_facts.len() + wiki_facts.len();
+    let mut items: Vec<Value> = local_facts
+        .iter()
+        .map(|f| serde_json::to_value(f).unwrap_or(Value::Null))
+        .collect();
+    items.extend(
+        wiki_facts
+            .iter()
+            .map(|f| serde_json::to_value(f).unwrap_or(Value::Null)),
+    );
     Ok(FactsSearchResult {
         query: query.q.clone(),
         lang: query.lang.clone(),
@@ -198,8 +226,12 @@ pub(crate) async fn search(
         total_local: local_facts.len(),
         total_wiki: wiki_facts.len(),
         wiki_status,
+        total,
+        items,
         local_facts,
         wiki_facts,
+        degraded,
+        upstream_status,
     })
 }
 
@@ -208,7 +240,8 @@ async fn fetch_wiki_facts(
     q: &str,
     lang: &str,
     max_items: usize,
-) -> Result<Vec<WikiFactItem>, UpstreamError> {
+    deadline: UpstreamDeadline,
+) -> Result<(Vec<WikiFactItem>, bool, Option<u16>), UpstreamError> {
     let base = state.upstream.config().wikipedia_base(lang);
     let mut search_url = Url::parse(&format!("{base}/w/api.php"))
         .map_err(|e| UpstreamError::InvalidUrl(e.to_string()))?;
@@ -221,13 +254,18 @@ async fn fetch_wiki_facts(
         .append_pair("format", "json")
         .append_pair("utf8", "1");
 
-    let json = state.upstream.get_json(search_url.as_str()).await?;
+    let json = state
+        .upstream
+        .get_json_deadline(search_url.as_str(), deadline)
+        .await?;
     let hits = json["query"]["search"]
         .as_array()
         .cloned()
         .unwrap_or_default();
 
     let mut out = Vec::new();
+    let mut degraded = false;
+    let mut upstream_status = None;
     for hit in hits.into_iter().take(3) {
         let Some(title) = hit.get("title").and_then(Value::as_str) else {
             continue;
@@ -236,7 +274,17 @@ async fn fetch_wiki_facts(
         let encoded_slug: String = url::form_urlencoded::byte_serialize(slug.as_bytes()).collect();
         let summary_url = format!("{base}/api/rest_v1/page/summary/{encoded_slug}");
 
-        if let Ok(sum) = state.upstream.get_json(&summary_url).await {
+        // Summary hanya bila sisa budget cukup; selain itu snippet lokal.
+        let summary = if deadline.has_at_least(MIN_FALLBACK_BUDGET) {
+            state
+                .upstream
+                .get_json_deadline(&summary_url, deadline)
+                .await
+        } else {
+            Err(UpstreamError::Timeout)
+        };
+        let summary_status = summary.as_ref().err().and_then(|e| e.upstream_status());
+        if let Ok(sum) = summary {
             if let Some(extract) = sum.get("extract").and_then(Value::as_str) {
                 let page_url = sum["content_urls"]["desktop"]["page"]
                     .as_str()
@@ -254,6 +302,10 @@ async fn fetch_wiki_facts(
             }
         }
 
+        degraded = true;
+        if upstream_status.is_none() {
+            upstream_status = summary_status;
+        }
         let snippet = hit
             .get("snippet")
             .and_then(Value::as_str)
@@ -271,7 +323,7 @@ async fn fetch_wiki_facts(
         }
     }
 
-    Ok(out)
+    Ok((out, degraded, upstream_status))
 }
 
 pub(crate) async fn random(
@@ -281,16 +333,18 @@ pub(crate) async fn random(
     let want_live = query.source == "live"
         || (query.source == "auto" && query.category.is_none() && query.lang == "en");
 
+    let mut degraded = false;
+    let mut upstream_status = None;
     if want_live {
-        if let Ok(live) = fetch_live_random_fact(state, &query.lang).await {
-            return Ok(live);
-        }
-        if query.source == "live" {
-            return Err(ApiError::new(
-                axum::http::StatusCode::BAD_GATEWAY,
-                "UPSTREAM_UNAVAILABLE",
-                "live fact provider is currently unavailable",
-            ));
+        match fetch_live_random_fact(state, &query.lang).await {
+            Ok(live) => return Ok(live),
+            Err(err) => {
+                if query.source == "live" {
+                    return Err(err.into_api_error());
+                }
+                degraded = true;
+                upstream_status = err.upstream_status();
+            }
         }
     }
 
@@ -322,6 +376,8 @@ pub(crate) async fn random(
         source: picked.source.to_string(),
         source_url: None,
         origin: "curated",
+        degraded,
+        upstream_status,
     })
 }
 
@@ -353,6 +409,8 @@ async fn fetch_live_random_fact(
             source: "Wikipedia Indonesia".to_string(),
             source_url,
             origin: "live-wikipedia",
+            degraded: false,
+            upstream_status: None,
         });
     }
 
@@ -379,6 +437,8 @@ async fn fetch_live_random_fact(
             .to_string(),
         source_url: json["source_url"].as_str().map(str::to_string),
         origin: "live-uselessfacts",
+        degraded: false,
+        upstream_status: None,
     })
 }
 
@@ -446,6 +506,7 @@ pub(crate) async fn on_this_day(
         kind: query.kind.clone(),
         lang: query.lang.clone(),
         total: entries.len(),
+        items: entries.clone(),
         entries,
     })
 }
@@ -476,25 +537,33 @@ pub(crate) async fn quotes(state: &AppState, query: &QuotesQuery) -> ApiResult<Q
         results.shuffle(&mut rng);
     }
 
+    let mut degraded = false;
+    let mut upstream_status = None;
     if needle.is_none() && query.lang != "id" && results.len() < query.limit {
         let url = format!(
             "{}/api/random",
             state.upstream.config().zenquotes_base.trim_end_matches('/')
         );
-        if let Ok(json) = state.upstream.get_json(&url).await {
-            if let Some(first) = json.as_array().and_then(|a| a.first()) {
-                if let (Some(text), Some(author)) = (first["q"].as_str(), first["a"].as_str()) {
-                    results.insert(
-                        0,
-                        QuoteItem {
-                            text: text.to_string(),
-                            author: author.to_string(),
-                            lang: "en".to_string(),
-                            category: "inspirasi".to_string(),
-                            origin: "live-zenquotes",
-                        },
-                    );
+        match state.upstream.get_json(&url).await {
+            Ok(json) => {
+                if let Some(first) = json.as_array().and_then(|a| a.first()) {
+                    if let (Some(text), Some(author)) = (first["q"].as_str(), first["a"].as_str()) {
+                        results.insert(
+                            0,
+                            QuoteItem {
+                                text: text.to_string(),
+                                author: author.to_string(),
+                                lang: "en".to_string(),
+                                category: "inspirasi".to_string(),
+                                origin: "live-zenquotes",
+                            },
+                        );
+                    }
                 }
+            }
+            Err(err) => {
+                degraded = true;
+                upstream_status = err.upstream_status();
             }
         }
     }
@@ -505,6 +574,9 @@ pub(crate) async fn quotes(state: &AppState, query: &QuotesQuery) -> ApiResult<Q
         query: query.q.clone(),
         lang: query.lang.clone(),
         total: results.len(),
+        items: results.clone(),
         quotes: results,
+        degraded,
+        upstream_status,
     })
 }

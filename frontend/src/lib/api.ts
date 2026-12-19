@@ -15,11 +15,11 @@ export interface ApiResponse {
   durationMs: number;
 }
 
-/** Kegagalan sebelum respons HTTP diterima: jaringan putus atau timeout. */
+/** Kegagalan sebelum respons HTTP diterima: jaringan putus, timeout, atau dibatalkan. */
 export class NetworkError extends Error {
-  readonly kind: 'network' | 'timeout';
+  readonly kind: 'network' | 'timeout' | 'canceled';
 
-  constructor(kind: 'network' | 'timeout', message: string) {
+  constructor(kind: 'network' | 'timeout' | 'canceled', message: string) {
     super(message);
     this.name = 'NetworkError';
     this.kind = kind;
@@ -31,6 +31,8 @@ export interface ApiRequestOptions {
   headers?: Record<string, string>;
   body?: string | undefined;
   timeoutMs?: number;
+  /** Sinyal dari pemanggil untuk membatalkan request (mis. tombol Batal). */
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -45,7 +47,30 @@ export async function apiFetch(
 ): Promise<ApiResponse> {
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const external = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const cleanup = () => {
+    window.clearTimeout(timer);
+    external?.removeEventListener('abort', onExternalAbort);
+  };
+  const abortError = () => {
+    const canceled = Boolean(external?.aborted) && !timedOut;
+    return new NetworkError(
+      canceled ? 'canceled' : 'timeout',
+      canceled
+        ? 'Permintaan dibatalkan.'
+        : `Request melewati batas ${Math.round(timeoutMs / 1000)} detik dan dibatalkan.`,
+    );
+  };
   const started = performance.now();
 
   let response: Response;
@@ -60,13 +85,11 @@ export async function apiFetch(
     if (options.body !== undefined) init.body = options.body;
     response = await fetch(path, init);
   } catch (error) {
-    window.clearTimeout(timer);
+    cleanup();
     if (error instanceof DOMException && error.name === 'AbortError') {
-      throw new NetworkError(
-        'timeout',
-        `Request melewati batas ${Math.round(timeoutMs / 1000)} detik dan dibatalkan.`,
-      );
+      throw abortError();
     }
+    if (controller.signal.aborted) throw abortError();
     throw new NetworkError(
       'network',
       'Tidak bisa menghubungi server. Periksa koneksi lalu coba lagi.',
@@ -104,19 +127,22 @@ export async function apiFetch(
       bodyText += decoder.decode();
     }
   } catch (error) {
-    window.clearTimeout(timer);
+    cleanup();
     if (error instanceof DOMException && error.name === 'AbortError') {
+      const canceled = Boolean(external?.aborted) && !timedOut;
+      if (canceled) throw new NetworkError('canceled', 'Permintaan dibatalkan.');
       throw new NetworkError(
         'timeout',
         `Membaca respons melewati batas ${Math.round(timeoutMs / 1000)} detik dan dibatalkan.`,
       );
     }
+    if (controller.signal.aborted) throw abortError();
     throw new NetworkError(
       'network',
       'Koneksi terputus saat membaca respons server.',
     );
   }
-  window.clearTimeout(timer);
+  cleanup();
 
   return {
     status: response.status,

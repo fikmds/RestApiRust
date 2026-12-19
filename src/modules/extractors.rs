@@ -12,7 +12,11 @@
 //!   `VALIDATION_ERROR`.
 //! - [`ValidatedQuery<T>`]: query di-parse menjadi pasangan key/value
 //!   ter-decode (duplikat dipertahankan), lalu `T::from_pairs`
-//!   mengumpulkan error; ada error -> 400 `INVALID_QUERY`.
+//!   mengumpulkan error; ada error -> 400 `INVALID_QUERY`. Error key
+//!   tak dikenal/duplikat dari middleware query guard
+//!   ([`QueryGuardErrors`]) digabungkan ke agregator yang sama, jadi
+//!   `?page=0&per_page=9999&foo=1` melaporkan ketiga masalahnya dalam
+//!   satu respons, bukan hanya `foo`.
 //! - [`ValidatedPath<T>`]: seperti `Path<T>` axum, rejection dipetakan
 //!   ke 400 `INVALID_PATH` dengan errors[]. Handler yang butuh pesan
 //!   path lebih spesifik bisa parse manual (mis.
@@ -36,7 +40,7 @@ use serde_json::{Map, Number, Value};
 use crate::modules::error::ApiError;
 use crate::modules::state::AppState;
 use crate::modules::validation::{
-    parse_query_pairs, FieldError, ValidateBody, ValidateQuery, ValidationErrors,
+    parse_query_pairs, FieldError, QueryGuardErrors, ValidateBody, ValidateQuery, ValidationErrors,
 };
 
 /// Body JSON tervalidasi. Pemakaian:
@@ -176,6 +180,16 @@ where
         let mut errors = ValidationErrors::new();
         let query = T::from_pairs(&pairs, &mut errors);
         query.check_limits(state.limits.max_per_page, &mut errors);
+        // Error key dari query guard (unknown/duplicate) ikut satu
+        // respons dengan error nilai di atas; yang sudah dilaporkan
+        // `from_pairs` sendiri tidak didobelkan.
+        if let Some(guard_errors) = parts
+            .extensions
+            .get::<QueryGuardErrors>()
+            .and_then(|guard| guard.take())
+        {
+            errors.extend_guard_errors(guard_errors);
+        }
         if errors.is_empty() {
             Ok(Self(query))
         } else {

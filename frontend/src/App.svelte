@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { apiFetch, errorMessage, isSuccessStatus, NetworkError, parseJson } from './lib/api';
   import DownloaderStudio from './lib/components/DownloaderStudio.svelte';
   import EndpointExplorer from './lib/components/EndpointExplorer.svelte';
@@ -14,12 +14,12 @@
   type Theme = 'light' | 'dark';
 
   const TABS: { id: StudioTab; label: string; icon: string; hint: string }[] = [
-    { id: 'downloader', label: 'Downloader', icon: '↓', hint: 'TikTok, YouTube, ekstrak & probe URL' },
+    { id: 'downloader', label: 'Downloader', icon: '↓', hint: 'TikTok, YouTube, ekstrak & periksa URL' },
     { id: 'search', label: 'Search', icon: '⌕', hint: 'Wikipedia, GitHub, crates, musik, buku, kamus' },
     { id: 'facts', label: 'Fakta', icon: '✦', hint: 'Fakta unik, sejarah hari ini, kutipan' },
     { id: 'tools', label: 'Tools', icon: '⚙', hint: 'QR, hash, encode, generator, teks, waktu' },
-    { id: 'items', label: 'Items', icon: '▤', hint: 'CRUD item in-memory dengan filter & sort' },
-    { id: 'explorer', label: 'API Explorer', icon: '{ }', hint: 'Coba semua endpoint + inspeksi respons' },
+    { id: 'items', label: 'Items', icon: '▤', hint: 'Kelola item dengan filter dan urutan' },
+    { id: 'explorer', label: 'API Explorer', icon: '{ }', hint: 'Coba semua endpoint dan lihat respons' },
   ];
 
   let endpoints = $state<EndpointMeta[]>([]);
@@ -27,6 +27,15 @@
   let catalogError = $state('');
   let itemsRefresh = $state(0);
   let activeTab = $state<StudioTab>('downloader');
+  let visited = $state<Record<StudioTab, boolean>>({
+    downloader: true,
+    search: false,
+    facts: false,
+    tools: false,
+    items: false,
+    explorer: false,
+  });
+  const scrollByTab: Partial<Record<StudioTab, number>> = {};
 
   function initialTheme(): Theme {
     const saved = document.documentElement.dataset.theme;
@@ -48,18 +57,54 @@
     }
   }
 
-  function selectTab(id: StudioTab) {
+  async function activateTab(
+    id: StudioTab,
+    historyMode: 'push' | 'none' = 'push',
+  ) {
+    if (id === activeTab) return;
+    scrollByTab[activeTab] = window.scrollY;
     activeTab = id;
-    try {
-      window.history.replaceState(null, '', `#${id}`);
-    } catch {
-      // Hash URL opsional; abaikan bila history tidak tersedia.
+    visited[id] = true;
+    if (historyMode === 'push') {
+      try {
+        window.history.pushState(null, '', `#${id}`);
+      } catch {
+        // Hash URL opsional; abaikan bila history tidak tersedia.
+      }
     }
+    await tick();
+    window.scrollTo({ top: scrollByTab[id] ?? 0, behavior: 'instant' });
+  }
+
+  function selectTab(id: StudioTab) {
+    void activateTab(id);
+  }
+
+  function onTabKeydown(event: KeyboardEvent, index: number) {
+    let nextIndex: number | null = null;
+    if (event.key === 'ArrowRight') nextIndex = (index + 1) % TABS.length;
+    else if (event.key === 'ArrowLeft') {
+      nextIndex = (index - 1 + TABS.length) % TABS.length;
+    } else if (event.key === 'Home') nextIndex = 0;
+    else if (event.key === 'End') nextIndex = TABS.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = TABS[nextIndex];
+    if (!nextTab) return;
+    void activateTab(nextTab.id);
+    void tick().then(() => {
+      document.getElementById(`tab-${nextTab.id}`)?.focus();
+    });
   }
 
   function tabFromHash(): StudioTab | null {
     const raw = window.location.hash.replace(/^#/, '');
     return TABS.some((tab) => tab.id === raw) ? (raw as StudioTab) : null;
+  }
+
+  function syncFromHash() {
+    const next = tabFromHash();
+    if (next && next !== activeTab) void activateTab(next, 'none');
   }
 
   async function loadCatalog() {
@@ -91,8 +136,18 @@
 
   onMount(() => {
     theme = initialTheme();
-    activeTab = tabFromHash() ?? activeTab;
+    const fromHash = tabFromHash();
+    if (fromHash) {
+      activeTab = fromHash;
+      visited[fromHash] = true;
+    }
     void loadCatalog();
+    window.addEventListener('hashchange', syncFromHash);
+    window.addEventListener('popstate', syncFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncFromHash);
+      window.removeEventListener('popstate', syncFromHash);
+    };
   });
 
   let pluginCount = $derived(new Set(endpoints.map((e) => e.plugin)).size);
@@ -107,7 +162,7 @@
       <span class="brand-mark" aria-hidden="true">R</span>
       <div>
         <p class="brand-name">RestApiRust</p>
-        <p class="brand-sub">All-in-One REST API &amp; Studio</p>
+        <p class="brand-sub">REST API dan studio dalam satu tempat</p>
       </div>
     </div>
     <div class="theme-toggle" role="group" aria-label="Tema tampilan">
@@ -134,12 +189,9 @@
 <main id="konten" class="shell main">
   <section class="hero" aria-labelledby="hero-title">
     <div class="hero-copy">
-      <p class="eyebrow">Rust + Axum · Plugin Registry · Svelte 5</p>
-      <h1 id="hero-title">Satu server untuk downloader, search, fakta, tools, dan CRUD.</h1>
-      <p class="hero-sub">
-        Semua endpoint hidup sebagai plugin dengan metadata terdaftar, dilindungi rate limit,
-        batas body, dan proteksi SSRF. Dashboard ini memakai origin yang sama dengan API.
-      </p>
+      <h1 id="hero-title">
+        Satu tempat untuk mencoba downloader, pencarian, fakta, tools, dan pengelolaan item dari API ini.
+      </h1>
     </div>
     <dl class="hero-stats">
       <div>
@@ -164,7 +216,7 @@
   />
 
   <div class="studio-tabs" role="tablist" aria-label="Menu studio">
-    {#each TABS as tab (tab.id)}
+    {#each TABS as tab, index (tab.id)}
       <button
         type="button"
         role="tab"
@@ -175,6 +227,7 @@
         class="studio-tab"
         class:active={activeTab === tab.id}
         onclick={() => selectTab(tab.id)}
+        onkeydown={(event) => onTabKeydown(event, index)}
       >
         <span class="tab-icon mono" aria-hidden="true">{tab.icon}</span>
         <span class="tab-text">
@@ -185,42 +238,48 @@
     {/each}
   </div>
 
-  <div
-    id={`panel-${activeTab}`}
-    class="tab-panel"
-    class:panel={activeTab === 'downloader' ||
-      activeTab === 'search' ||
-      activeTab === 'facts' ||
-      activeTab === 'tools'}
-    role="tabpanel"
-    aria-labelledby={`tab-${activeTab}`}
-  >
-    {#if activeTab === 'downloader'}
-      <DownloaderStudio />
-    {:else if activeTab === 'search'}
-      <SearchStudio />
-    {:else if activeTab === 'facts'}
-      <FactsStudio />
-    {:else if activeTab === 'tools'}
-      <ToolsStudio />
-    {:else if activeTab === 'items'}
-      <ItemsPanel refreshSignal={itemsRefresh} />
-    {:else}
-      <EndpointExplorer
-        {endpoints}
-        {catalogState}
-        error={catalogError}
-        onRetry={loadCatalog}
-        onMutated={() => (itemsRefresh += 1)}
-      />
-    {/if}
-  </div>
+  {#each TABS as tab (tab.id)}
+    <div
+      id={`panel-${tab.id}`}
+      class="tab-panel"
+      class:panel={tab.id === 'downloader' ||
+        tab.id === 'search' ||
+        tab.id === 'facts' ||
+        tab.id === 'tools'}
+      role="tabpanel"
+      aria-labelledby={`tab-${tab.id}`}
+      hidden={activeTab !== tab.id}
+      inert={activeTab !== tab.id}
+    >
+      {#if visited[tab.id]}
+        {#if tab.id === 'downloader'}
+          <DownloaderStudio />
+        {:else if tab.id === 'search'}
+          <SearchStudio />
+        {:else if tab.id === 'facts'}
+          <FactsStudio />
+        {:else if tab.id === 'tools'}
+          <ToolsStudio />
+        {:else if tab.id === 'items'}
+          <ItemsPanel refreshSignal={itemsRefresh} />
+        {:else}
+          <EndpointExplorer
+            {endpoints}
+            {catalogState}
+            error={catalogError}
+            onRetry={loadCatalog}
+            onMutated={() => (itemsRefresh += 1)}
+          />
+        {/if}
+      {/if}
+    </div>
+  {/each}
 </main>
 
 <footer class="site-footer">
   <div class="shell footer-inner">
     <p>
-      RestApiRust: REST API Rust dan Axum dengan plugin registry. Info API ada di
+      RestApiRust: REST API Rust dan Axum. Info API ada di
       <code>GET /api</code>, katalog endpoint di <code>GET /api/endpoints</code>.
     </p>
     <p class="footer-note">
@@ -328,26 +387,15 @@
 
   .hero-copy {
     flex: 1 1 420px;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
 
-  .eyebrow {
-    color: var(--accent);
-    font-weight: 700;
-    font-size: 0.82rem;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-  }
-
   .hero h1 {
     font-size: clamp(1.55rem, 3.2vw, 2.25rem);
     letter-spacing: -0.025em;
-  }
-
-  .hero-sub {
-    color: var(--muted);
     max-width: 68ch;
   }
 
@@ -459,6 +507,10 @@
     min-width: 0;
   }
 
+  .tab-panel[hidden] {
+    display: none;
+  }
+
   .site-footer {
     border-top: 1px solid var(--border);
     padding-block: 20px 28px;
@@ -478,13 +530,54 @@
   }
 
   @media (max-width: 640px) {
+    .main {
+      gap: 14px;
+      padding-block: 16px 28px;
+    }
+
+    .hero {
+      gap: 12px;
+    }
+
+    .hero h1 {
+      font-size: 1.32rem;
+    }
+
     .hero-stats {
       width: 100%;
+      gap: 8px;
     }
 
     .hero-stats > div {
       flex: 1;
       min-width: 0;
+      padding: 8px 10px;
+    }
+
+    .hero-stats dd {
+      font-size: 1.15rem;
+    }
+
+    .studio-tabs {
+      display: flex;
+      gap: 8px;
+      max-width: 100%;
+      overflow-x: auto;
+      scroll-snap-type: x proximity;
+      -webkit-overflow-scrolling: touch;
+      padding-bottom: 4px;
+      scrollbar-width: thin;
+    }
+
+    .studio-tab {
+      flex: 0 0 auto;
+      min-width: 152px;
+      scroll-snap-align: start;
+      padding: 10px 12px;
+    }
+
+    .tab-hint {
+      display: none;
     }
 
     .theme-toggle {

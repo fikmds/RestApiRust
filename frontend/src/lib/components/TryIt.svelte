@@ -166,7 +166,14 @@
     }
 
     if (collectErrors) errors = nextErrors;
-    if (Object.keys(nextErrors).length > 0) return null;
+    if (Object.keys(nextErrors).length > 0) {
+      if (collectErrors) {
+        const first = Object.keys(nextErrors)[0];
+        const param = endpoint.params.find((p) => keyOf(p) === first);
+        if (param) document.getElementById(inputId(param))?.focus();
+      }
+      return null;
+    }
 
     const queryText = query.toString();
     const url = queryText ? `${path}?${queryText}` : path;

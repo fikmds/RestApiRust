@@ -1,8 +1,13 @@
 //! Integration tests for the full application router (`build_app()`).
 //!
 //! Written against the public contract:
-//! - success envelope `{ success: true, data, meta? }`
-//! - error envelope `{ success: false, error: { code, message, details? } }`
+//! - success envelope `{ success: true, data, meta: { request_id, ... } }`
+//! - error envelope `{ success: false, error: { code, message, details? },
+//!   meta: { request_id } }`, with `meta.request_id` equal to the
+//!   `x-request-id` header
+//! - CORS preflight on every `/api/*` path, per-route `Cache-Control`,
+//!   and query errors aggregated across unknown/duplicate keys and
+//!   invalid values in one 400
 //! - root `GET|HEAD /` serves the frontend HTML (see `tests/frontend.rs`);
 //!   API info is `GET /api`, plus `GET /api/health`, `GET /api/endpoints`
 //!   (filters `method`/`plugin`/`category`/`search`),
@@ -28,7 +33,8 @@ use axum::body::Body;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use rust_axum_rest_api::build_app;
+use rust_axum_rest_api::modules::config::Config;
+use rust_axum_rest_api::{build_app, build_app_with_config};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -208,6 +214,24 @@ fn method_set(methods: &[&str]) -> BTreeSet<String> {
     methods.iter().map(|method| method.to_string()).collect()
 }
 
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers
+        .get(name)
+        .unwrap_or_else(|| panic!("response must carry a {name} header: {headers:?}"))
+        .to_str()
+        .unwrap_or_else(|_| panic!("{name} header must be ASCII: {headers:?}"))
+}
+
+/// Parses a comma-separated header (Allow, Access-Control-Allow-Methods,
+/// ...) into a set of trimmed values, lowercased for header names.
+fn header_set(headers: &HeaderMap, name: &str) -> BTreeSet<String> {
+    header_value(headers, name)
+        .split(',')
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect()
+}
+
 /// Reads a pagination counter from `meta.pagination` (the one true shape;
 /// a flat `meta.total` would be contract drift and must fail here).
 fn meta_u64(body: &Value, key: &str) -> Option<u64> {
@@ -307,14 +331,24 @@ async fn api_info_and_health_return_success_envelope() {
     assert_eq!(body["data"]["health_url"], json!("/api/health"));
     assert_eq!(
         headers.get(header::CACHE_CONTROL).unwrap(),
-        "no-store",
-        "API responses must be no-store: {headers:?}"
+        "public, max-age=60",
+        "GET /api is public for 60s: {headers:?}"
+    );
+    assert_eq!(
+        body["meta"]["request_id"],
+        json!(header_value(&headers, "x-request-id")),
+        "meta.request_id must equal the x-request-id header: {body}"
     );
 
-    let (status, _headers, body) = request(&app, "GET", "/api/health", None).await;
+    let (status, headers, body) = request(&app, "GET", "/api/health", None).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_success(&body);
     assert_eq!(body["data"]["status"], json!("ok"), "body: {body}");
+    assert_eq!(
+        headers.get(header::CACHE_CONTROL).unwrap(),
+        "no-store",
+        "health is live status and must not be cached: {headers:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1815,5 +1849,369 @@ async fn head_error_responses_have_empty_body() {
             "no-store",
             "HEAD {uri} API error must be no-store: {headers:?}"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CORS, request_id in body, per-route Cache-Control
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cors_preflight_is_uniform_and_items_keep_allow() {
+    let app = build_app();
+    let preflight = |method: &'static str| {
+        [
+            ("origin", "https://example.com"),
+            ("access-control-request-method", method),
+            (
+                "access-control-request-headers",
+                "content-type, x-request-id",
+            ),
+        ]
+    };
+
+    // Non-items endpoint: preflight succeeds uniformly even though the
+    // route itself only registers GET, and Allow lists exactly the
+    // registered methods.
+    let (status, headers, bytes) = send_raw(
+        &app,
+        "OPTIONS",
+        "/api/search/wikipedia",
+        None,
+        &preflight("GET"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "preflight must succeed");
+    assert!(bytes.is_empty(), "preflight must not return a body");
+    assert_eq!(
+        header_value(&headers, "access-control-allow-origin"),
+        "*",
+        "default CORS origin is wildcard: {headers:?}"
+    );
+    assert!(
+        !headers.contains_key("access-control-allow-credentials"),
+        "wildcard CORS must not allow credentials: {headers:?}"
+    );
+    assert_eq!(
+        header_set(&headers, "access-control-allow-methods"),
+        method_set(&["get", "post", "put", "patch", "delete", "head", "options", "trace",])
+    );
+    assert_eq!(
+        header_set(&headers, "access-control-allow-headers"),
+        method_set(&["content-type", "x-request-id"])
+    );
+    assert_eq!(allow_set(&headers), method_set(&["GET"]));
+    assert_eq!(header_value(&headers, "cache-control"), "no-store");
+    assert!(headers.contains_key("x-request-id"));
+
+    // Items preflight keeps the exact Allow of the registered OPTIONS
+    // handlers, collection and item alike.
+    let (status, headers, _bytes) =
+        send_raw(&app, "OPTIONS", "/api/items", None, &preflight("POST")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(header_value(&headers, "access-control-allow-origin"), "*");
+    assert_eq!(allow_set(&headers), method_set(&["GET", "POST", "OPTIONS"]));
+    let (status, headers, _bytes) = send_raw(
+        &app,
+        "OPTIONS",
+        "/api/items/999999",
+        None,
+        &preflight("DELETE"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        allow_set(&headers),
+        method_set(&["GET", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+    );
+
+    // Plain OPTIONS (no preflight headers) is unchanged: items answer
+    // 204 + Allow from their handler.
+    let (status, headers, bytes) = send_raw(&app, "OPTIONS", "/api/items", None, &[]).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(bytes.is_empty());
+    assert_eq!(allow_set(&headers), method_set(&["GET", "POST", "OPTIONS"]));
+
+    // Actual cross-origin request: wildcard origin plus the exposed
+    // headers JavaScript needs (request id, rate limit, retry-after).
+    let (status, headers, body) = request_with_headers(
+        &app,
+        "GET",
+        "/api",
+        None,
+        &[("origin", "https://example.com")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(header_value(&headers, "access-control-allow-origin"), "*");
+    assert_eq!(
+        header_set(&headers, "access-control-expose-headers"),
+        method_set(&[
+            "x-request-id",
+            "x-ratelimit-limit",
+            "x-ratelimit-remaining",
+            "x-ratelimit-reset",
+            "retry-after",
+        ])
+    );
+    assert_eq!(
+        body["meta"]["request_id"],
+        json!(header_value(&headers, "x-request-id"))
+    );
+}
+
+#[tokio::test]
+async fn cors_specific_origins_match_exactly() {
+    let app = build_app_with_config(Config {
+        cors_allowed_origins: vec![
+            "https://app.example.com".to_string(),
+            "http://localhost:5173".to_string(),
+        ],
+        ..Config::default()
+    });
+
+    for (origin, allowed) in [
+        ("https://app.example.com", true),
+        ("http://localhost:5173", true),
+        ("https://sub.app.example.com", false),
+        ("https://app.example.com.evil.example", false),
+        ("http://app.example.com", false),
+        ("https://evil.example.com", false),
+    ] {
+        let (status, headers, _bytes) = send_raw(
+            &app,
+            "OPTIONS",
+            "/api/items",
+            None,
+            &[
+                ("origin", origin),
+                ("access-control-request-method", "POST"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "preflight from {origin}");
+        if allowed {
+            assert_eq!(
+                header_value(&headers, "access-control-allow-origin"),
+                origin,
+                "allowed origin must be echoed exactly: {headers:?}"
+            );
+            assert!(
+                header_set(&headers, "vary").contains("origin"),
+                "specific-origin responses must Vary on Origin: {headers:?}"
+            );
+            assert!(
+                !headers.contains_key("access-control-allow-credentials"),
+                "credentials stay off for specific origins too: {headers:?}"
+            );
+        } else {
+            assert!(
+                !headers.contains_key("access-control-allow-origin"),
+                "origin {origin} must not be allowed: {headers:?}"
+            );
+        }
+
+        let (status, headers, _body) =
+            request_with_headers(&app, "GET", "/api", None, &[("origin", origin)]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.contains_key("access-control-allow-origin"),
+            allowed,
+            "actual request from {origin}: {headers:?}"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "invalid CORS_ALLOWED_ORIGINS")]
+fn invalid_cors_origin_fails_startup() {
+    let _app = build_app_with_config(Config {
+        cors_allowed_origins: vec!["https://example.com/path".to_string()],
+        ..Config::default()
+    });
+}
+
+#[tokio::test]
+async fn request_id_in_success_and_error_bodies() {
+    let app = build_app();
+    let (id, _created) = create_item(&app, json!({ "name": "Kopi" })).await;
+    let item_uri = format!("/api/items/{id}");
+
+    // List: meta.request_id merges with meta.pagination, and a valid
+    // client-supplied id is honored in header and body alike.
+    let (status, headers, body) = request_with_headers(
+        &app,
+        "GET",
+        "/api/items",
+        None,
+        &[("x-request-id", "client-req-1")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(header_value(&headers, "x-request-id"), "client-req-1");
+    assert_eq!(body["meta"]["request_id"], json!("client-req-1"));
+    assert_eq!(meta_u64(&body, "total"), Some(1), "body: {body}");
+    assert_eq!(body["meta"]["pagination"]["page"], json!(1));
+
+    // Error: meta.request_id at the top level, equal to the header.
+    let (status, headers, body) = request(&app, "GET", "/api/items/999999", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "body: {body}");
+    assert_eq!(assert_error_shape(&body), "NOT_FOUND");
+    assert_eq!(
+        body["meta"]["request_id"],
+        json!(header_value(&headers, "x-request-id")),
+        "error meta.request_id must equal the header: {body}"
+    );
+    assert_eq!(header_value(&headers, "cache-control"), "no-store");
+
+    // HEAD: empty body, but Content-Length matches the GET body
+    // including meta.request_id (same client id on both).
+    let (status, _headers, get_bytes) = send_raw(
+        &app,
+        "GET",
+        &item_uri,
+        None,
+        &[("x-request-id", "client-req-2")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, headers, head_bytes) = send_raw(
+        &app,
+        "HEAD",
+        &item_uri,
+        None,
+        &[("x-request-id", "client-req-2")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(head_bytes.is_empty(), "HEAD must not return a body");
+    assert_eq!(
+        header_value(&headers, "content-length"),
+        get_bytes.len().to_string(),
+        "HEAD content-length must match the GET body length"
+    );
+    assert_eq!(header_value(&headers, "x-request-id"), "client-req-2");
+}
+
+#[tokio::test]
+async fn cache_control_is_per_route_and_errors_never_cached() {
+    let app = build_app();
+
+    for (uri, expected) in [
+        ("/api/endpoints", "public, max-age=300"),
+        ("/api", "public, max-age=60"),
+        ("/api/health", "no-store"),
+        ("/api/items", "no-store"),
+        ("/api/tools/password", "no-store"),
+        ("/api/tools/qr?text=halo", "no-store"),
+        ("/api/facts/random?source=curated", "no-store"),
+        ("/api/facts/quotes", "no-store"),
+    ] {
+        let (status, headers, body) = request(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "GET {uri} body: {body}");
+        assert_eq!(
+            header_value(&headers, "cache-control"),
+            expected,
+            "GET {uri}"
+        );
+    }
+
+    // QR SVG is deterministic: cached for a day.
+    let (status, headers, bytes) =
+        send_raw(&app, "GET", "/api/tools/qr?text=halo&format=svg", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        header_value(&headers, "content-type").starts_with("image/svg+xml"),
+        "headers: {headers:?}"
+    );
+    assert_eq!(
+        header_value(&headers, "cache-control"),
+        "public, max-age=86400"
+    );
+    assert!(!bytes.is_empty());
+
+    // Mutations are never cached.
+    let (status, headers, body) =
+        request(&app, "POST", "/api/items", Some(json!({ "name": "Kopi" }))).await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    assert_eq!(header_value(&headers, "cache-control"), "no-store");
+
+    // Errors on otherwise-public routes are no-store.
+    for uri in [
+        "/api/endpoints?method=FETCH",
+        "/api/search/wikipedia?foo=1",
+        "/api/facts/random?source=bogus",
+        "/api/downloader/tiktok?foo=1",
+    ] {
+        let (status, headers, body) = request(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "GET {uri} body: {body}");
+        assert_eq!(
+            header_value(&headers, "cache-control"),
+            "no-store",
+            "GET {uri} error must not be cached"
+        );
+    }
+}
+
+#[tokio::test]
+async fn query_guard_and_value_errors_aggregate_in_one_400() {
+    let app = build_app();
+
+    // The reported bug: unknown key plus two invalid values must all
+    // be reported at once, exactly once each.
+    let (status, _headers, body) =
+        request(&app, "GET", "/api/items?page=0&per_page=9999&foo=1", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    assert_eq!(assert_error_shape(&body), "INVALID_QUERY");
+    let fields = validation_fields(&body);
+    assert_eq!(
+        fields.iter().cloned().collect::<BTreeSet<_>>(),
+        ["foo", "page", "per_page"]
+            .iter()
+            .map(|field| field.to_string())
+            .collect::<BTreeSet<_>>(),
+        "body: {body}"
+    );
+    assert_eq!(fields.len(), 3, "no duplicated errors: {body}");
+
+    // Duplicate key plus invalid value plus unknown key.
+    let (status, _headers, body) =
+        request(&app, "GET", "/api/items?page=0&page=2&foo=1", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+    let codes: BTreeSet<String> = body["error"]["details"]["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|error| {
+            format!(
+                "{}:{}",
+                error["field"].as_str().unwrap(),
+                error["code"].as_str().unwrap()
+            )
+        })
+        .collect();
+    for expected in [
+        "page:INVALID_VALUE",
+        "page:DUPLICATE_FIELD",
+        "foo:UNKNOWN_FIELD",
+    ] {
+        assert!(codes.contains(expected), "missing {expected} in {body}");
+    }
+
+    // Same aggregation on catalog and search routes (no upstream call
+    // happens: validation rejects first).
+    for (uri, expected_fields) in [
+        ("/api/endpoints?method=FETCH&foo=1", vec!["foo", "method"]),
+        (
+            "/api/search/wikipedia?limit=0&foo=1",
+            vec!["foo", "limit", "q"],
+        ),
+    ] {
+        let (status, _headers, body) = request(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "GET {uri} body: {body}");
+        let fields: BTreeSet<String> = validation_fields(&body).into_iter().collect();
+        for field in expected_fields {
+            assert!(fields.contains(field), "GET {uri} missing {field}: {body}");
+        }
     }
 }

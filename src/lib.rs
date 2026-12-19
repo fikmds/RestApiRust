@@ -62,6 +62,12 @@ pub fn build_app_with_config(config: Config) -> Router {
     .expect("failed to load plugins: registry error");
 
     let registry = Arc::new(registry);
+    // Origin CORS tidak valid adalah kesalahan startup (sama seperti
+    // env yang rusak di `Config::try_from_env`), bukan alasan diam-diam
+    // membuka wildcard.
+    let cors_origins = config
+        .normalized_cors_allowed_origins()
+        .expect("invalid CORS_ALLOWED_ORIGINS configuration");
     let limits = Arc::new(config.limits.clone());
     let upstream = Arc::new(config.upstream.clone());
     let state = AppState::with_config(registry.clone(), limits.clone(), upstream);
@@ -75,13 +81,18 @@ pub fn build_app_with_config(config: Config) -> Router {
     //   already exist in the router; adding the frontend/API-404 fallback
     //   first means middleware also covers unmatched paths.
     // - Layers run outside-in in reverse order of addition. The request
-    //   flow is: request_id -> security_headers -> head_strip ->
-    //   body_limit_guard -> rate_limit -> concurrency_limit ->
-    //   request_timeout -> trace -> catch_panic -> query_guard ->
-    //   handler. That way 429/503/timeout/panic responses still carry
-    //   the request id and security headers, HEAD bodies are stripped
-    //   for every response kind, and the query guard runs inside the
-    //   rate limit right before the handler.
+    //   flow is: request_id -> security_headers/cache -> cors ->
+    //   head_strip -> rate_limit ->
+    //   body_limit_guard -> concurrency_limit -> request_timeout ->
+    //   trace -> query_guard -> catch_panic -> handler. That way
+    //   413/429/503/504/panic responses still carry the request id
+    //   (header and `meta.request_id`), security/cache headers, and CORS
+    //   headers; CORS preflight is answered before routing and rate
+    //   limiting (no quota consumed) but still gets an `Allow` header
+    //   from the registry; the body-limit guard sits inside the rate
+    //   limit so its 413 carries `x-ratelimit-*`; HEAD bodies are
+    //   stripped for every response kind; and the query guard runs
+    //   inside the rate limit right before the handler.
     // - `Extension(frontend)` and `DefaultBodyLimit` are innermost:
     //   they only feed the fallback handler / body extractors.
     router
@@ -89,13 +100,13 @@ pub fn build_app_with_config(config: Config) -> Router {
         .fallback(frontend_fallback)
         .layer(Extension(frontend))
         .layer(DefaultBodyLimit::max(limits.max_body_bytes))
-        .layer(from_fn_with_state(
-            registry,
-            modules::middleware::query_guard,
-        ))
         .layer(CatchPanicLayer::custom(|_panic| {
             modules::error::ApiError::internal("handler panicked").into_response()
         }))
+        .layer(from_fn_with_state(
+            registry.clone(),
+            modules::middleware::query_guard,
+        ))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|request: &Request| {
@@ -125,13 +136,14 @@ pub fn build_app_with_config(config: Config) -> Router {
         ))
         .layer(from_fn_with_state(
             limit_state.clone(),
-            modules::limit::rate_limit,
-        ))
-        .layer(from_fn_with_state(
-            limit_state,
             modules::limit::body_limit_guard,
         ))
+        .layer(from_fn_with_state(limit_state, modules::limit::rate_limit))
         .layer(from_fn(modules::middleware::head_strip))
+        .layer(from_fn_with_state(
+            Arc::new(modules::middleware::CorsState::new(&cors_origins, registry)),
+            modules::middleware::cors,
+        ))
         .layer(from_fn(modules::middleware::security_headers))
         .layer(from_fn(modules::middleware::request_id))
 }
